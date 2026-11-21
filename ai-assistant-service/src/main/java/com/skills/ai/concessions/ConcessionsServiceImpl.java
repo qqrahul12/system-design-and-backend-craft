@@ -86,16 +86,18 @@ public class ConcessionsServiceImpl implements ConcessionsService {
     private void broadcastOrderEvent(ConcessionOrder order) {
         orderEventSink.tryEmitNext(order);
         if (redisTemplate != null) {
-            try {
-                Map<String, Object> payload = Map.of(
-                        "nodeId", nodeId,
-                        "order", order
-                );
-                String json = objectMapper.writeValueAsString(payload);
-                redisTemplate.convertAndSend("cinemind:topic:orders", json);
-            } catch (Exception e) {
-                log.debug("Redis order event broadcast skipped: {}", e.getMessage());
-            }
+            java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    Map<String, Object> payload = Map.of(
+                            "nodeId", nodeId,
+                            "order", order
+                    );
+                    String json = objectMapper.writeValueAsString(payload);
+                    redisTemplate.convertAndSend("cinemind:topic:orders", json);
+                } catch (Exception e) {
+                    log.debug("Redis order event broadcast skipped: {}", e.getMessage());
+                }
+            });
         }
     }
 

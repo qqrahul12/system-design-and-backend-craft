@@ -95,12 +95,14 @@ public class TicketServiceImpl implements TicketService {
         seatEventSink.tryEmitNext(eventWithNode);
 
         if (redisTemplate != null) {
-            try {
-                String json = objectMapper.writeValueAsString(eventWithNode);
-                redisTemplate.convertAndSend("cinemind:topic:seats", json);
-            } catch (Exception e) {
-                log.debug("Redis Pub/Sub broadcast skipped: {}", e.getMessage());
-            }
+            java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    String json = objectMapper.writeValueAsString(eventWithNode);
+                    redisTemplate.convertAndSend("cinemind:topic:seats", json);
+                } catch (Exception e) {
+                    log.debug("Redis Pub/Sub broadcast skipped: {}", e.getMessage());
+                }
+            });
         }
     }
 

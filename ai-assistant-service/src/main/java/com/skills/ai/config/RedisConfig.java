@@ -39,6 +39,7 @@ public class RedisConfig {
     @Bean
     public LettuceClientConfigurationBuilderCustomizer lettuceClientConfigurationBuilderCustomizer() {
         return clientConfigurationBuilder -> {
+            clientConfigurationBuilder.commandTimeout(Duration.ofMillis(2000));
             if (sslEnabled) {
                 log.info("Enabling TLS with SNI for Redis host: {}", redisHost);
                 SslOptions sslOptions = SslOptions.builder()

@@ -34,6 +34,8 @@ spring:
       database: 0
       ssl:
         enabled: true
+      timeout: ${SPRING_DATA_REDIS_TIMEOUT:2000ms}
+      connect-timeout: ${SPRING_DATA_REDIS_CONNECT_TIMEOUT:2000ms}
 
   # Disable unused auto-configurations
   autoconfigure:
@@ -75,5 +77,8 @@ management:
       show-details: always
       probes:
         enabled: true
+  health:
+    redis:
+      enabled: false # Prevent remote Redis SSL handshakes from blocking Actuator health check probe
 
 
