@@ -35,6 +35,7 @@ import { Permissions, rbacPolicyEngine } from '@/services/rbacRegistry'
 import { apiClient } from '@/services/apiClient'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
+import { TOP_UP_PRESETS, TRANSACTION_FILTERS } from '@/config'
 
 const API_BASE =
   typeof window !== 'undefined'
@@ -847,7 +848,7 @@ export default function WalletPage() {
                 Select Top-Up Amount
               </label>
               <div className="grid grid-cols-4 gap-3">
-                {[25, 50, 100, 250].map((amt) => {
+                {TOP_UP_PRESETS.slice(0, 4).map((amt) => {
                   const isSelected = !customAmount && topUpAmount === amt
                   return (
                     <button
@@ -978,17 +979,17 @@ export default function WalletPage() {
 
           {/* Filter Pills */}
           <div className="flex items-center gap-1.5 flex-wrap">
-            {['ALL', 'TOP_UP', 'TICKET', 'CONCESSIONS', 'SPLIT'].map((t) => (
+            {TRANSACTION_FILTERS.map((f) => (
               <button
-                key={t}
-                onClick={() => setFilterType(t)}
+                key={f.id}
+                onClick={() => setFilterType(f.id)}
                 className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  filterType === t
+                  filterType === f.id
                     ? 'bg-purple-600 text-white'
                     : 'bg-zinc-800/80 text-zinc-400 hover:text-white'
                 }`}
               >
-                {t}
+                {f.label}
               </button>
             ))}
           </div>

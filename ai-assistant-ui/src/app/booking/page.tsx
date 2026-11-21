@@ -53,6 +53,15 @@ import {
   rbacPolicyEngine,
 } from '@/services'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import {
+  SEAT_TIERS,
+  type SeatTier,
+  type TierConfig,
+  getSeatTier,
+  AUDITORIUM_LAYOUT,
+  MOVIE_GENRES,
+  getScreeningDates,
+} from '@/config'
 
 const API_BASE =
   typeof window !== 'undefined'
@@ -86,82 +95,11 @@ interface Movie {
   ageRating?: string
 }
 
-const GENRES = ['All', 'Sci-Fi', 'Epic', 'Drama', 'Action', 'Romance']
-
-function getDynamicScreeningDates() {
-  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-  const result = []
-  const today = new Date()
-  for (let i = 0; i < 5; i++) {
-    const d = new Date(today)
-    d.setDate(today.getDate() + i)
-    const id = i === 0 ? 'today' : i === 1 ? 'tomorrow' : days[d.getDay()].substring(0, 3).toLowerCase()
-    const label = i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : days[d.getDay()].substring(0, 3)
-    const date = `${months[d.getMonth()]} ${d.getDate()}`
-    const dayName = days[d.getDay()]
-    result.push({ id, label, date, dayName })
-  }
-  return result
-}
-
-const SCREENING_DATES = getDynamicScreeningDates()
-const ROWS = ['A', 'B', 'C', 'D', 'E']
-const COLS_LEFT = [1, 2, 3]
-const COLS_RIGHT = [4, 5, 6]
-
-type SeatTier = 'VIP_RECLINER' | 'PRIME_RESERVED' | 'STANDARD' | 'ACCESSIBLE'
-
-interface TierConfig {
-  name: string
-  basePrice: number
-  description: string
-  seats: string[]
-  badgeColor: string
-  borderColor: string
-}
-
-const SEAT_TIERS: Record<SeatTier, TierConfig> = {
-  VIP_RECLINER: {
-    name: 'VIP Heated Leather Recliner',
-    basePrice: 24.5,
-    description: 'Motorized reclining, heated seat, food tray, Dolby Atmos focal center',
-    seats: ['C3', 'C4', 'D3', 'D4'],
-    badgeColor: 'text-amber-300 bg-amber-500/10 border-amber-500/30',
-    borderColor: 'border-amber-400/80',
-  },
-  PRIME_RESERVED: {
-    name: 'Prime Stadium Reserved',
-    basePrice: 19.5,
-    description: 'Extra legroom, luxury plush rocker, central field of view',
-    seats: ['B3', 'B4', 'C2', 'C5', 'D2', 'D5'],
-    badgeColor: 'text-purple-300 bg-purple-500/10 border-purple-500/30',
-    borderColor: 'border-purple-400/70',
-  },
-  STANDARD: {
-    name: 'Standard Stadium',
-    basePrice: 16.0,
-    description: 'Ergonomic high-back theater seat with cup holder',
-    seats: ['A2', 'A3', 'A4', 'A5', 'B2', 'B5', 'E2', 'E3', 'E4', 'E5'],
-    badgeColor: 'text-zinc-300 bg-zinc-800 border-zinc-700',
-    borderColor: 'border-zinc-700',
-  },
-  ACCESSIBLE: {
-    name: 'Wheelchair & Companion Bay',
-    basePrice: 16.0,
-    description: 'Step-free flat entrance bay with companion adjacent seating',
-    seats: ['A1', 'A6', 'E1', 'E6'],
-    badgeColor: 'text-cyan-300 bg-cyan-500/10 border-cyan-500/30',
-    borderColor: 'border-cyan-400/70',
-  },
-}
-
-function getSeatTier(seatId: string): SeatTier {
-  if (SEAT_TIERS.VIP_RECLINER.seats.includes(seatId)) return 'VIP_RECLINER'
-  if (SEAT_TIERS.PRIME_RESERVED.seats.includes(seatId)) return 'PRIME_RESERVED'
-  if (SEAT_TIERS.ACCESSIBLE.seats.includes(seatId)) return 'ACCESSIBLE'
-  return 'STANDARD'
-}
+const GENRES = MOVIE_GENRES as unknown as string[]
+const SCREENING_DATES = getScreeningDates()
+const ROWS = AUDITORIUM_LAYOUT.rows as unknown as string[]
+const COLS_LEFT = AUDITORIUM_LAYOUT.colsLeft as unknown as number[]
+const COLS_RIGHT = AUDITORIUM_LAYOUT.colsRight as unknown as number[]
 
 function getFormatMultiplier(fmt: string): number {
   if (fmt.includes('IMAX')) return 1.15

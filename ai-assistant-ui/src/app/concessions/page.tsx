@@ -48,6 +48,7 @@ import {
   rbacPolicyEngine,
 } from '@/services'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import { FNB_CATEGORIES, DIETARY_OPTIONS, POS_DISCOUNT_PRESETS, QUICK_CASH_TENDERS } from '@/config'
 
 const API_BASE =
   typeof window !== 'undefined'
@@ -1101,17 +1102,17 @@ function ConcessionsContent() {
                 </div>
 
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                  {['ALL', 'Combos', 'Popcorn', 'Beverages', 'Hot Food', 'Candy'].map((cat) => (
+                  {FNB_CATEGORIES.map((catConfig) => (
                     <button
-                      key={cat}
-                      onClick={() => setSelectedCategory(cat)}
+                      key={catConfig.id}
+                      onClick={() => setSelectedCategory(catConfig.id)}
                       className={`px-3 py-1.5 rounded-xl text-xs font-semibold shrink-0 transition ${
-                        selectedCategory === cat
+                        selectedCategory === catConfig.id
                           ? 'bg-purple-600 text-white shadow-sm shadow-purple-600/40 font-bold'
                           : 'bg-zinc-900 text-zinc-400 hover:text-white border border-zinc-800'
                       }`}
                     >
-                      {cat}
+                      {catConfig.label}
                     </button>
                   ))}
                 </div>
@@ -1881,7 +1882,7 @@ function ConcessionsContent() {
         <div className="flex items-center gap-2 pt-1">
           <span className="text-[11px] font-mono text-zinc-500">Dietary:</span>
           <div className="flex flex-wrap gap-1.5">
-            {['ALL', 'Gluten-Free', 'Vegan', 'Vegetarian', 'Halal'].map((diet) => (
+            {DIETARY_OPTIONS.map((diet) => (
               <button
                 key={diet}
                 onClick={() => setSelectedDietary(diet)}

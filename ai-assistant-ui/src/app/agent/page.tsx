@@ -34,6 +34,7 @@ import {
 } from 'lucide-react'
 import { agentService, authService, type UserPersona, Permissions, rbacPolicyEngine } from '@/services'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
+import { PRESET_GOALS } from '@/config'
 
 const API_BASE =
   typeof window !== 'undefined'
@@ -79,29 +80,6 @@ interface McpTool {
     required?: string[]
   }
 }
-
-const PRESET_GOALS = [
-  {
-    title: '🎬 Inception VIP Booking',
-    desc: '2 Center seats for Inception tonight with promo CINE20 & check popcorn rules',
-    prompt: 'Book 2 premier center seats for Inception tonight with promo CINE20 and verify popcorn rules',
-  },
-  {
-    title: '🍿 Interstellar Sci-Fi Odyssey',
-    desc: 'Dolby format, VIP seating lock, apply VIP50 voucher & inspect refund cutoff',
-    prompt: 'Reserve Dolby tickets for Interstellar with VIP50 voucher and verify theater cancellation refund window',
-  },
-  {
-    title: '🛡️ Compliance & Safety Audit',
-    desc: 'Check MPAA R-rating restrictions and quota limit enforcement for 4 tickets',
-    prompt: 'Reserve 4 tickets for Oppenheimer tonight, check R-rated age guidelines, and verify ticket quota limits',
-  },
-  {
-    title: '🍅 Critic Intelligence & Swarm Booking',
-    desc: 'Query live Rotten Tomatoes & Metacritic scores for Dune 2 and reserve 2 IMAX seats',
-    prompt: 'Fetch live Rotten Tomatoes critic scores and critical consensus for Dune: Part Two, verify seat availability, and lock 2 premier IMAX seats',
-  },
-]
 
 function parseInlineMarkdown(text: string) {
   const parts = text.split(/(\*\*[^*]+\*\*)/g)
