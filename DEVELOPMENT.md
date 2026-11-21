@@ -38,6 +38,7 @@ Every pull request, commit, and code modification must strictly follow SOLID eng
 
 ### S — Single Responsibility Principle (SRP)
 - **Backend Controllers**: Controllers (`AdminController`, `ConcessionsController`, `TicketController`) only handle HTTP request routing, parameter extraction, status codes, and authorization checks. **Zero business calculations or cryptographic operations inside controllers.**
+- **AI & Prompt Engineering Segregation**: Domain services (`AdminAnalyticsService`, `MovieCatalogService`) must never construct raw inline prompt strings or directly invoke `ChatClient`. All prompts reside in external template files (`src/main/resources/prompts/*.st`), rendered via Spring AI `PromptTemplate`, and AI execution is isolated behind dedicated agent abstractions (`YieldIntelligenceService`).
 - **Cryptographic Segregation**: Cryptographic hashing, token generation, and HMAC signatures are isolated in dedicated services (`TicketSignatureService`, `HmacTicketSignatureService`), decoupled from domain persistence.
 - **Frontend Presentation**: React UI pages in `ai-assistant-ui/src/app` must never invoke raw `fetch(...)` directly. All network operations must delegate to strongly-typed domain services in `src/services/` (`movieService`, `ticketService`, `walletService`, `concessionsService`, `authService`).
 
@@ -79,6 +80,7 @@ Every pull request, commit, and code modification must strictly follow SOLID eng
 | **Mediator Pattern** | Multi-Agent Swarm Orchestrator | `MultiAgentOrchestratorService`, `CinemaAgent`, `AgentWebSocketHandler`. Coordinates autonomous booking, ticketing, and concierge agents without direct agent-to-agent coupling. |
 | **Observer / Pub-Sub** | Real-Time Live Streaming | Spring WebFlux `Flux<ServerSentEvent>`, browser `EventSource`, and WebSockets (`/ws/agents`). Broadcasts live seat locks, kitchen orders, and agent traces. |
 | **Memento / Double-Entry Ledger** | Digital Wallet Auditability | `WalletTransaction`. Maintains immutable, historical credit/debit records with balance reconstruction capabilities. |
+| **Externalized Prompt Template** | AI Agents & Swarm Personas | `src/main/resources/prompts/*.st`, Spring AI `PromptTemplate`, `Resource`. Isolates prompt engineering from Java bytecode; zero raw prompt strings in services. |
 
 ### 3.2 Frontend UI Design Patterns
 

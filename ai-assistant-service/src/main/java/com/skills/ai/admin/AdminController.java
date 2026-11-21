@@ -40,6 +40,12 @@ public class AdminController {
         return ResponseEntity.ok(adminAnalyticsService.getStructuredExecutiveBriefing());
     }
 
+    @PostMapping("/recommendations/generate")
+    public ResponseEntity<java.util.List<Map<String, Object>>> generateRecommendations() {
+        authService.requireRole(AuthService.UserRole.EXECUTIVE_ADMIN);
+        return ResponseEntity.ok(adminAnalyticsService.forceRegenerateAiRecommendations());
+    }
+
     @PostMapping("/circuit-breaker/toggle-stripe-failure")
     public ResponseEntity<Map<String, Object>> toggleStripeFailure(@RequestBody(required = false) Map<String, Object> req) {
         authService.requireRole(AuthService.UserRole.EXECUTIVE_ADMIN);

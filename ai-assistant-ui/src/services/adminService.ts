@@ -39,6 +39,9 @@ export const adminService = {
   generateBriefing: (): Promise<ExecutiveBriefing> =>
     apiClient.post<ExecutiveBriefing>('/api/v1/admin/briefing'),
 
+  generateRecommendations: (): Promise<any[]> =>
+    apiClient.post<any[]>('/api/v1/admin/recommendations/generate'),
+
   getCircuitBreakerStatus: (): Promise<CircuitBreakerStatus> =>
     apiClient.get<CircuitBreakerStatus>('/api/v1/admin/circuit-breaker/status'),
 

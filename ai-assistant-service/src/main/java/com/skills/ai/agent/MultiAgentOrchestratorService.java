@@ -139,6 +139,15 @@ public class MultiAgentOrchestratorService {
                         "Validates MPAA age ratings, enforces maximum seat quota per transaction, and checks transaction integrity.",
                         List.of("audit_compliance"),
                         "Gemini 3.8 Flash"
+                ),
+                new AgentPersona(
+                        "yield_intelligence",
+                        "Executive Yield & Intelligence Strategist",
+                        "📈",
+                        "Box Office Yield & Market Trends",
+                        "Analyzes live circuit box office velocity, seat occupancy, and MCP market benchmarks to formulate dynamic surge triggers and operational directives.",
+                        List.of("get_public_cinema_insights", "search_movies", "check_seats"),
+                        "Gemini 3.8 Flash / Groq LPU"
                 )
         );
     }

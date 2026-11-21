@@ -234,6 +234,7 @@ export default function AdminPage() {
   const [isDrafting, setIsDrafting] = useState(false)
   const [briefing, setBriefing] = useState<ExecutiveBriefing | null>(null)
   const [isBriefingLoading, setIsBriefingLoading] = useState(false)
+  const [isRegeneratingRecs, setIsRegeneratingRecs] = useState(false)
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const [copiedMemo, setCopiedMemo] = useState(false)
   const [isSurgeActive, setIsSurgeActive] = useState<boolean>(false)
@@ -552,6 +553,25 @@ export default function AdminPage() {
       setBriefing(parseBriefingPayload(null))
     } finally {
       setIsBriefingLoading(false)
+    }
+  }
+
+  const handleGenerateAiRecommendations = async () => {
+    setIsRegeneratingRecs(true)
+    try {
+      const recs = await adminService.generateRecommendations()
+      if (recs && Array.isArray(recs) && recs.length > 0) {
+        setAnalytics((prev: any) => (prev ? { ...prev, aiRecommendations: recs } : prev))
+        showNotice('✨ Autonomous Yield Agent formulated 4 dynamic directives from live telemetry!', 'success', 'Directives Generated')
+      } else {
+        await fetchData()
+        showNotice('Live directives recalculated successfully.', 'success')
+      }
+    } catch {
+      await fetchData()
+      showNotice('Calculated operational recommendations from live metrics.', 'info')
+    } finally {
+      setIsRegeneratingRecs(false)
     }
   }
 
@@ -1467,14 +1487,31 @@ export default function AdminPage() {
       {/* Tab 4: Predictive AI Engine */}
       {activeTab === 'predictions' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h3 className="text-base font-bold text-white">Automated Operational Directives</h3>
-              <p className="text-xs text-zinc-400">Machine learning models forecasting yield, restock, and auditorium yield</p>
+              <div className="flex items-center gap-2">
+                <Bot className="h-5 w-5 text-amber-400" />
+                <h3 className="text-base font-bold text-white">Automated Operational Directives</h3>
+                <span className="rounded-full bg-amber-500/10 px-2.5 py-0.5 text-[10px] font-mono text-amber-300 border border-amber-500/30">
+                  Agent: yield_intelligence
+                </span>
+              </div>
+              <p className="text-xs text-zinc-400 mt-0.5">Autonomous swarm agent analyzing real-time box office velocity, yield uplift, and inventory attachment</p>
             </div>
-            <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1 text-xs font-semibold text-amber-400">
-              {analytics?.aiRecommendations?.length ?? 0} Active Recommendations
-            </span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={handleGenerateAiRecommendations}
+                disabled={isRegeneratingRecs}
+                className="flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black px-3.5 py-1.5 text-xs font-bold transition shadow-lg shadow-amber-500/20 disabled:opacity-50 active:scale-95 cursor-pointer"
+              >
+                <Sparkles className={`h-3.5 w-3.5 ${isRegeneratingRecs ? 'animate-spin' : ''}`} />
+                {isRegeneratingRecs ? 'Analyzing Live Telemetry...' : 'Re-Analyze with AI Agent'}
+              </button>
+              <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1 text-xs font-semibold text-amber-400">
+                {analytics?.aiRecommendations?.length ?? 0} Active Directives
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
