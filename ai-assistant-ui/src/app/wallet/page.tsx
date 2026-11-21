@@ -295,15 +295,14 @@ export default function WalletPage() {
   const isAuthorized = Boolean(
     currentUser &&
     currentUser.isAuthenticated &&
-    currentUser.role !== 'ANONYMOUS' &&
-    currentUser.role !== 'AUDITORIUM_USHER'
+    rbacPolicyEngine.canAccessRoute(currentUser, '/wallet')
   )
 
   if (!isAuthorized && !isLoadingAuth) {
     return (
       <RbacAccessShield
         title="Patron Wallet Access Required"
-        requiredRoles={['VIP_PATRON', 'STANDARD_GUEST', 'CINEMA_MANAGER', 'EXECUTIVE_ADMIN']}
+        requiredPermissions={[Permissions.BOOK_SEATS, Permissions.ORDER_FNB]}
         currentUser={currentUser}
         description="The CineMind Digital Wallet requires an authenticated patron or manager session. Sign in to top up stored value, manage payment methods, and view double-entry ledger audits."
       />

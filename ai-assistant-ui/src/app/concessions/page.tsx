@@ -159,10 +159,10 @@ function ConcessionsContent() {
       .then((u) => {
         setCurrentUser(u)
         if (u) {
-          if (u.role === 'AUDITORIUM_USHER') {
-            setConcessionsViewMode('USHER_DISPATCH')
-          } else if (u.role === 'CINEMA_MANAGER' || u.role === 'EXECUTIVE_ADMIN') {
+          if (rbacPolicyEngine.hasPermission(u, Permissions.MANAGE_FNB_MENU) || rbacPolicyEngine.hasPermission(u, Permissions.ADMIN_ACCESS)) {
             setConcessionsViewMode('POS_COUNTER')
+          } else if (rbacPolicyEngine.hasPermission(u, Permissions.DISPATCH_FNB_ORDER)) {
+            setConcessionsViewMode('USHER_DISPATCH')
           } else {
             setConcessionsViewMode('PATRON')
           }

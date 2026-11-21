@@ -174,19 +174,19 @@ function ManagerPortalContent() {
       if (Array.isArray(p) && p.length > 0) {
         setSessions(
           p
-            .filter((persona: any) => persona.role !== 'ANONYMOUS')
+            .filter((persona: any) => persona.isAuthenticated !== false)
             .map((persona: any, idx: number) => ({
               id: `sess-${persona.role.toLowerCase().slice(0, 3)}-${persona.userId || Math.random().toString(36).substring(2, 7)}`,
               user: persona.fullName,
               role: persona.role,
               ip: `10.0.4.${20 + idx}`,
               device:
-                persona.role === 'AUDITORIUM_USHER'
-                  ? 'iPad Turnstile Scanner'
-                  : persona.role === 'EXECUTIVE_ADMIN'
+                rbacPolicyEngine.hasPermission(persona, Permissions.ADMIN_ACCESS)
                   ? 'MacBook Pro (Chrome)'
-                  : persona.role === 'CINEMA_MANAGER'
+                  : rbacPolicyEngine.hasPermission(persona, Permissions.MANAGE_THEATRE)
                   ? 'Operations Desk Terminal'
+                  : rbacPolicyEngine.hasPermission(persona, Permissions.SCAN_GATE_PASS)
+                  ? 'iPad Turnstile Scanner'
                   : 'Mobile Safari Client',
               activeAgo: idx === 0 ? 'Just now' : `${idx * 2}m ago`,
               status: 'ACTIVE' as const,
@@ -252,7 +252,7 @@ function ManagerPortalContent() {
   }
 
   const handleFlushSessions = () => {
-    setSessions((prev) => prev.filter((s) => s.role === 'CINEMA_MANAGER' || s.role === 'EXECUTIVE_ADMIN'))
+    setSessions((prev) => prev.filter((s) => rbacPolicyEngine.hasPermission(s, Permissions.MANAGE_THEATRE) || rbacPolicyEngine.hasPermission(s, Permissions.ADMIN_ACCESS)))
     showToast('Global token revocation executed: All patron and usher sessions terminated.')
   }
 

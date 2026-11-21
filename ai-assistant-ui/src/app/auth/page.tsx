@@ -15,7 +15,7 @@ import {
   UserCheck,
   Loader2,
 } from 'lucide-react'
-import { authService, UserPersona, validateLoginInput } from '@/services'
+import { authService, UserPersona, validateLoginInput, Permissions, rbacPolicyEngine } from '@/services'
 
 interface FieldErrors {
   email?: string
@@ -76,12 +76,12 @@ export default function AuthPage() {
       setStatusType('success')
       setStatusMsg(`Authenticated as ${user.fullName || user.name || 'Patron'} (${user.role})`)
       setTimeout(() => {
-        if (user.role === 'EXECUTIVE_ADMIN') {
+        if (rbacPolicyEngine.hasPermission(user, Permissions.ADMIN_ACCESS)) {
           router.push('/admin')
-        } else if (user.role === 'AUDITORIUM_USHER') {
-          router.push('/tickets')
-        } else if (user.role === 'CINEMA_MANAGER') {
+        } else if (rbacPolicyEngine.hasPermission(user, Permissions.MANAGE_THEATRE)) {
           router.push('/manager')
+        } else if (rbacPolicyEngine.hasPermission(user, Permissions.SCAN_GATE_PASS)) {
+          router.push('/tickets')
         } else {
           router.push('/booking')
         }

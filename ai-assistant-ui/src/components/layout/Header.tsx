@@ -16,6 +16,7 @@ import {
   Key,
 } from 'lucide-react'
 import { authService, walletService } from '@/services'
+import { rbacPolicyEngine, Permissions } from '@/services/rbacRegistry'
 
 const API_BASE =
   typeof window !== 'undefined'
@@ -115,7 +116,6 @@ export default function Header() {
   const isAuthenticated = Boolean(
     currentUser &&
     currentUser.isAuthenticated &&
-    currentUser.role !== 'ANONYMOUS' &&
     pathname !== '/logout'
   )
 
@@ -127,7 +127,7 @@ export default function Header() {
     }
     try {
       const u = await authService.getCurrentUser()
-      if (u && u.isAuthenticated && u.role !== 'ANONYMOUS') {
+      if (u && u.isAuthenticated) {
         setCurrentUser(u)
         const w = await walletService.getWalletSummary().catch(() => null)
         setWalletBalance(w?.balance || 0)
@@ -239,13 +239,7 @@ export default function Header() {
                   {currentUser?.fullName}
                 </span>
                 <span className="text-[9px] font-mono text-purple-400">
-                  {currentUser?.roleDisplayName || (
-                    currentUser?.role === 'VIP_PATRON' ? '👑 VIP Member'
-                    : currentUser?.role === 'EXECUTIVE_ADMIN' ? '🛡️ Director'
-                    : currentUser?.role === 'CINEMA_MANAGER' ? '🎬 Operations Manager'
-                    : currentUser?.role === 'AUDITORIUM_USHER' ? '🎟️ Usher'
-                    : 'Member'
-                  )}
+                  {currentUser?.roleDisplayName || currentUser?.membershipTier || 'Member'}
                 </span>
               </div>
 
@@ -279,8 +273,8 @@ export default function Header() {
                   </div>
                 </div>
 
-                {/* Live Wallet Pill (only for patron & admin) */}
-                {currentUser?.role !== 'AUDITORIUM_USHER' && (
+                {/* Live Wallet Pill (only for patron & admin with wallet capabilities) */}
+                {rbacPolicyEngine.hasAnyPermission(currentUser, [Permissions.BOOK_SEATS, Permissions.ORDER_FNB]) && (
                   <div className="mt-2.5 mb-2 p-2 rounded-xl bg-[#1a1a1a] border border-[#2a2a2a] flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Wallet className="h-4 w-4 text-emerald-400" />
@@ -310,7 +304,7 @@ export default function Header() {
                     <User className="h-4 w-4 text-purple-400" />
                     <span>Account & Profile</span>
                   </Link>
-                  {currentUser?.role !== 'AUDITORIUM_USHER' && (
+                  {rbacPolicyEngine.hasAnyPermission(currentUser, [Permissions.BOOK_SEATS, Permissions.ORDER_FNB]) && (
                     <>
                       <Link
                         href="/wallet"

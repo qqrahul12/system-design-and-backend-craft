@@ -632,14 +632,14 @@ export default function AdminPage() {
       {toast && <Toast {...toast} onClose={() => setToast(null)} />}
 
       {/* Verified Executive Session Banner */}
-      {currentUser?.role === 'EXECUTIVE_ADMIN' && (
+      {rbacPolicyEngine.hasPermission(currentUser, Permissions.ADMIN_ACCESS) && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-2.5 rounded-2xl border border-purple-500/30 bg-purple-950/20 text-xs">
           <div className="flex items-center gap-2 text-purple-300 font-semibold">
             <ShieldCheck className="h-4 w-4 text-purple-400" />
             <span>Verified Executive Session: <strong>{currentUser?.fullName || currentUser?.name || 'Circuit Executive'}</strong> ({currentUser?.membershipTier || currentUser?.roleDisplayName || 'Executive Operations'}) • Clearance Level 5</span>
           </div>
           <span className="font-mono text-[11px] text-zinc-400 bg-zinc-900/80 px-2 py-0.5 rounded border border-zinc-800 self-start sm:self-auto">
-            RBAC: EXECUTIVE_ADMIN
+            PBAC: {currentUser?.roleDisplayName || 'EXECUTIVE_CLEARANCE'}
           </span>
         </div>
       )}

@@ -246,7 +246,6 @@ export default function Sidebar() {
   const isAuthenticated = Boolean(
     currentUser &&
     currentUser.isAuthenticated &&
-    currentUser.role !== 'ANONYMOUS' &&
     pathname !== '/logout'
   )
 
@@ -259,7 +258,7 @@ export default function Sidebar() {
     }
     try {
       const u = await authService.getCurrentUser()
-      if (u && u.isAuthenticated && u.role !== 'ANONYMOUS') {
+      if (u && u.isAuthenticated) {
         setCurrentUser(u)
         const w = await walletService.getWalletSummary().catch(() => null)
         if (w) setWalletBalance(w.balance || 0)
@@ -357,7 +356,7 @@ export default function Sidebar() {
         if (typeof window !== 'undefined') {
           localStorage.setItem('cinemind_role', u.role)
         }
-        setCurrentUser(u.role === 'ANONYMOUS' ? null : u)
+        setCurrentUser(u.isAuthenticated ? u : null)
         setNotice(`Switched persona to ${u.name || (u as any).fullName} (${(u as any).roleDisplayName || u.role})`)
         setTimeout(() => setNotice(null), 3000)
         const w = await walletService.getWalletSummary().catch(() => null)
@@ -463,19 +462,11 @@ export default function Sidebar() {
                   {currentUser?.fullName}
                 </p>
                 <p className="text-[10px] text-purple-400 font-mono truncate">
-                  {currentUser?.role === 'VIP_PATRON'
-                    ? '👑 VIP Member'
-                    : currentUser?.role === 'EXECUTIVE_ADMIN'
-                    ? '🛡️ Director'
-                    : currentUser?.role === 'CINEMA_MANAGER'
-                    ? '📋 Operations Manager'
-                    : currentUser?.role === 'AUDITORIUM_USHER'
-                    ? '🎟️ Floor Usher'
-                    : '👤 Member'}
+                  {currentUser?.roleDisplayName || currentUser?.membershipTier || '👤 Member'}
                 </p>
               </div>
             </div>
-            {currentUser?.role !== 'AUDITORIUM_USHER' && (
+            {rbacPolicyEngine.hasAnyPermission(currentUser, [Permissions.BOOK_SEATS, Permissions.ORDER_FNB]) && (
               <div className="text-right shrink-0">
                 <span className="text-[11px] font-mono font-bold text-emerald-400 block">
                   {formatCurrency(walletBalance, currentUser?.currency || 'USD')}
@@ -686,7 +677,7 @@ export default function Sidebar() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {(personas && personas.length > 0 ? personas : []).map((p) => {
-                  const isCurrent = currentUser?.role === p.role
+                  const isCurrent = (currentUser?.userId && p.userId && currentUser.userId === p.userId) || (currentUser?.email && p.email && currentUser.email.toLowerCase() === p.email.toLowerCase()) || currentUser?.role === p.role
                   const displayName = p.fullName || p.name || p.roleDisplayName || p.role
                   const badgeText = p.roleDisplayName || p.role
                   const descText = p.membershipTier || p.roleDisplayName || p.role

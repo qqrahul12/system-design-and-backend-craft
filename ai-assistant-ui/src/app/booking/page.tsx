@@ -1083,7 +1083,7 @@ REASON: <1 sentence why it matches>`
     if (!selectedMovie || selectedSeats.length === 0 || isProcessing) return
 
     // View pages are public; require authentication or guest choice only upon booking
-    if (!bypassAuthCheck && (!currentUser || currentUser.role === 'STANDARD_GUEST') && !isGuestCheckout) {
+    if (!bypassAuthCheck && (!currentUser || !currentUser.isAuthenticated) && !isGuestCheckout) {
       setIsAuthModalOpen(true)
       return
     }

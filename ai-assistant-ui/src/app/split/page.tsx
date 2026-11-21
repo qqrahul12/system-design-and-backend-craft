@@ -38,6 +38,7 @@ import {
   SplitBalanceSummary,
 } from '@/services/splitService'
 import { authService, UserPersona } from '@/services/authService'
+import { rbacPolicyEngine, Permissions } from '@/services/rbacRegistry'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 
 const QUICK_PRESETS = [
@@ -301,15 +302,14 @@ export default function SplitPage() {
   const isAuthorized = Boolean(
     currentUser &&
     currentUser.isAuthenticated &&
-    currentUser.role !== 'ANONYMOUS' &&
-    currentUser.role !== 'AUDITORIUM_USHER'
+    rbacPolicyEngine.canAccessRoute(currentUser, '/split')
   )
 
   if (!isAuthorized && !isLoading) {
     return (
       <RbacAccessShield
         title="SplitMoney Squad Access Required"
-        requiredRoles={['VIP_PATRON', 'STANDARD_GUEST', 'CINEMA_MANAGER', 'EXECUTIVE_ADMIN']}
+        requiredPermissions={[Permissions.BOOK_SEATS, Permissions.ORDER_FNB]}
         currentUser={currentUser}
         description="SplitMoney cooperative bill splitting and squad settlements require an authenticated patron session. Sign in to create cinema squads, itemize expenses, and settle balances with CineCash."
       />
@@ -375,7 +375,7 @@ export default function SplitPage() {
       </div>
 
       {/* Staff View Notice Banner */}
-      {currentUser && ['CINEMA_MANAGER', 'AUDITORIUM_USHER', 'EXECUTIVE_ADMIN'].includes(currentUser.role) && (
+      {currentUser && rbacPolicyEngine.hasAnyPermission(currentUser, [Permissions.MANAGE_THEATRE, Permissions.ADMIN_ACCESS, Permissions.SCAN_GATE_PASS]) && (
         <div className="rounded-2xl border border-amber-500/30 bg-amber-950/20 p-4 flex items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2.5 text-amber-300">
             <ShieldCheck className="h-4 w-4 text-amber-400 shrink-0" />

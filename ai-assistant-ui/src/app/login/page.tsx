@@ -16,6 +16,7 @@ import {
   Loader2,
 } from 'lucide-react'
 import { authService, UserPersona, validateLoginInput, validateRegisterInput } from '@/services/authService'
+import { rbacPolicyEngine, Permissions } from '@/services/rbacRegistry'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -113,12 +114,12 @@ export default function LoginPage() {
       setStatusType('success')
       setStatusMsg(`Welcome, ${user.fullName || user.name || 'Patron'}! Redirecting...`)
       setTimeout(() => {
-        if (user.role === 'EXECUTIVE_ADMIN') {
+        if (rbacPolicyEngine.hasPermission(user, Permissions.ADMIN_ACCESS)) {
           router.push('/admin')
-        } else if (user.role === 'AUDITORIUM_USHER') {
-          router.push('/tickets')
-        } else if (user.role === 'CINEMA_MANAGER') {
+        } else if (rbacPolicyEngine.hasPermission(user, Permissions.MANAGE_THEATRE)) {
           router.push('/manager')
+        } else if (rbacPolicyEngine.hasPermission(user, Permissions.SCAN_GATE_PASS)) {
+          router.push('/tickets')
         } else {
           router.push('/booking')
         }

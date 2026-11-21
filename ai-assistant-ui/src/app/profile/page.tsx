@@ -862,7 +862,7 @@ export default function ProfilePage() {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {personas.map((p) => {
-            const isCurrent = currentUser?.role === p.role
+            const isCurrent = (currentUser?.userId && p.userId && currentUser.userId === p.userId) || (currentUser?.email && p.email && currentUser.email.toLowerCase() === p.email.toLowerCase()) || currentUser?.role === p.role
             const isSwitching = switchingRole === p.role
 
             return (

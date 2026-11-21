@@ -118,7 +118,7 @@ export function RbacAccessShield({
 
   // Evaluate authorization
   const isAuthenticated = Boolean(
-    user && user.isAuthenticated && user.role !== 'ANONYMOUS'
+    user && user.isAuthenticated
   )
 
   const hasRoleMatch =
