@@ -1,0 +1,6 @@
+export * from './pageConfigs'
+export * from './cinemaConfigs'
+export * from './concessionsConfigs'
+export * from './walletConfigs'
+export * from './agentConfigs'
+export * from './dashboardConfigs'

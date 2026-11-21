@@ -17,94 +17,12 @@ import {
 } from 'lucide-react'
 import { authService, walletService } from '@/services'
 import { rbacPolicyEngine, Permissions } from '@/services/rbacRegistry'
+import { getPageMetadata } from '@/config'
 
 const API_BASE =
   typeof window !== 'undefined'
     ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
     : 'http://localhost:8080'
-
-const PAGE_TITLES: Record<string, { title: string; subtitle: string; icon: string }> = {
-  '/booking': {
-    title: 'Smart Movie Booking',
-    subtitle: 'High-Concurrency Reservation & AI Seat Optimization',
-    icon: '🎬',
-  },
-  '/concessions': {
-    title: 'Gourmet F&B Studio',
-    subtitle: 'AI Flavor Pairings, Real-Time Prep Queue & In-Seat Delivery',
-    icon: '🍿',
-  },
-  '/tickets': {
-    title: 'Pass Wallet & Gate Scan',
-    subtitle: 'HMAC-SHA256 Encrypted Offline QR Turnstile Verification',
-    icon: '🎟️',
-  },
-  '/wallet': {
-    title: 'CineCash Digital Wallet',
-    subtitle: 'Prepaid VIP Balance, Instant Top-Ups & Circuit Breaker',
-    icon: '💳',
-  },
-  '/split': {
-    title: 'SplitMoney Squad Bills',
-    subtitle: 'Group Concessions & Ticket Expense Splitting with Fair Share',
-    icon: '👥',
-  },
-  '/profile': {
-    title: 'Member Profile & RBAC Security',
-    subtitle: 'Session Credentials, Loyalty Tier & Role-Based Access Control',
-    icon: '👤',
-  },
-  '/auth': {
-    title: 'Single Sign-On & Identity Portal',
-    subtitle: 'Multi-Persona Authentication & Token Verification Gateway',
-    icon: '🔐',
-  },
-  '/login': {
-    title: 'Sign In & Access Portal',
-    subtitle: 'Member Credentials & 1-Click Persona Simulator',
-    icon: '🔑',
-  },
-  '/logout': {
-    title: 'Session Terminated',
-    subtitle: 'Safe Sign-Out & Identity Guard',
-    icon: '🚪',
-  },
-  '/account': {
-    title: 'Account Settings & Profile',
-    subtitle: 'Manage Credentials, Security & Preferences',
-    icon: '⚙️',
-  },
-  '/admin': {
-    title: 'Executive Studio & Intel',
-    subtitle: 'Real-Time Box Office, Dynamic Yield Surge & Auditorium Load',
-    icon: '💼',
-  },
-  '/agent': {
-    title: 'Autonomous Agent Swarm (MCP)',
-    subtitle: 'Standardized JSON-RPC 2.0 Autonomous Tool Orchestrator',
-    icon: '🤖',
-  },
-  '/tracing': {
-    title: 'APM Waterfall Distributed Traces',
-    subtitle: 'OpenTelemetry Trace Spans, DB Queries & MCP Latency Budgets',
-    icon: '⚡',
-  },
-  '/analytics': {
-    title: 'LLMOps & Telemetry Dashboard',
-    subtitle: 'SHA-256 Memoized Response Cache & Prompt Injection Guard',
-    icon: '📊',
-  },
-  '/documents': {
-    title: 'Document Intelligence & RAG',
-    subtitle: '768-Dim Gemini Embeddings & Semantic Search',
-    icon: '📄',
-  },
-  '/chat': {
-    title: 'Multi-Model AI Chat',
-    subtitle: 'Dual-Provider Engine: Gemini 3.8 Flash vs Groq LPU',
-    icon: '💬',
-  },
-}
 
 export default function Header() {
   const pathname = usePathname()
@@ -144,14 +62,8 @@ export default function Header() {
   useEffect(() => {
     // Sync browser tab title dynamically with active route icon & name
     if (typeof document !== 'undefined') {
-      const matched = Object.entries(PAGE_TITLES).find(([key]) =>
-        pathname === key || pathname.startsWith(key + '/')
-      )?.[1]
-      if (matched) {
-        document.title = `${matched.icon} ${matched.title} | CineMind AI`
-      } else {
-        document.title = '🎬 CineMind — Autonomous AI Cinema Operating System'
-      }
+      const meta = getPageMetadata(pathname)
+      document.title = `${meta.icon} ${meta.title} | CineMind AI`
     }
 
     fetchAuth()
@@ -177,14 +89,7 @@ export default function Header() {
     }
   }, [pathname])
 
-  const pageInfo =
-    Object.entries(PAGE_TITLES).find(([key]) =>
-      pathname === key || pathname.startsWith(key + '/'),
-    )?.[1] ?? {
-      title: 'CineMind Platform',
-      subtitle: 'Production-Grade AI Microservices',
-      icon: '✨',
-    }
+  const pageInfo = getPageMetadata(pathname)
 
   return (
     <header
