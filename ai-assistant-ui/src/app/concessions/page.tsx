@@ -342,6 +342,19 @@ function ConcessionsContent() {
       const raw = await ticketService.getTickets()
       let list: UserTicket[] = Array.isArray(raw) ? (raw as any) : []
 
+      // Deduplicate tickets by movieTitle + auditorium + seats, preserving the latest pass
+      const seen = new Set<string>()
+      const uniqueList: UserTicket[] = []
+      for (let i = list.length - 1; i >= 0; i--) {
+        const t = list[i]
+        const key = `${t.movieTitle}-${t.auditorium}-${(t.seats || []).join(',')}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          uniqueList.unshift(t)
+        }
+      }
+      list = uniqueList
+
       // If query parameters provided (e.g. redirected from booking confirmation)
       if (movieParam && seatsParam) {
         const parsedSeats = seatsParam.split(',').map((s) => s.trim()).filter(Boolean)
@@ -1660,92 +1673,95 @@ function ConcessionsContent() {
         </div>
       )}
 
-      {/* Active Theatrical Pass & Seat Delivery Destination Pod */}
-      <div className="rounded-2xl border border-amber-500/30 bg-gradient-to-r from-amber-950/20 via-zinc-900 to-zinc-950 p-5 space-y-4 shadow-xl">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400">
-              <Ticket className="h-4 w-4" />
+      {/* Active Theatrical Pass & In-Seat Delivery Card */}
+      <div className="relative overflow-hidden rounded-2xl border border-amber-500/30 bg-gradient-to-br from-zinc-950 via-zinc-900 to-amber-950/20 p-5 shadow-xl">
+        {/* Subtle background glow */}
+        <div className="pointer-events-none absolute -right-20 -top-20 h-48 w-48 rounded-full bg-amber-500/10 blur-3xl" />
+
+        {/* Top Header Row */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800/80 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 shadow-inner">
+              <Ticket className="h-5 w-5" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-sm font-bold text-white">Active Theatrical Pass & Seat Delivery</h3>
-                <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-400 border border-emerald-500/20">
+                <h3 className="text-sm font-bold text-white tracking-wide">Active Theatrical Pass & Seat Delivery</h3>
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-400 border border-emerald-500/20">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   Seat-Connected
                 </span>
               </div>
               <p className="text-xs text-zinc-400">
-                Gourmet treats, chef bites, and craft beverages are delivered directly to your cup holder before the show begins.
+                Gourmet treats, chef bites, and craft beverages are delivered directly to your seat before showtime.
               </p>
             </div>
           </div>
 
+          {/* Booking Switcher: Clean luxury dropdown instead of multi-row button sprawl */}
           {userTickets.length > 1 && (
-            <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-              <span>Multiple Bookings:</span>
-              <span className="font-bold text-amber-400">{userTickets.length} Passes Active</span>
+            <div className="flex items-center gap-2 self-start sm:self-auto bg-zinc-900/90 border border-zinc-800 hover:border-zinc-700 rounded-xl px-3 py-1.5 shadow-sm transition">
+              <span className="text-[11px] font-medium text-zinc-400 shrink-0">Switch Pass:</span>
+              <div className="relative">
+                <select
+                  value={activeTicket?.ticketId || ''}
+                  onChange={(e) => {
+                    const found = userTickets.find((t) => t.ticketId === e.target.value)
+                    if (found) handleSelectTicket(found)
+                  }}
+                  className="appearance-none bg-transparent pr-7 text-xs font-semibold text-amber-300 hover:text-amber-200 focus:outline-none cursor-pointer"
+                >
+                  {userTickets.map((t) => (
+                    <option key={t.ticketId} value={t.ticketId} className="bg-zinc-900 text-zinc-200">
+                      {t.movieTitle} — {t.auditorium || 'Auditorium'} ({t.seats?.join(', ') || 'VIP'})
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-0 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-amber-400" />
+              </div>
+              <span className="text-[10px] font-mono text-zinc-500 pl-1 border-l border-zinc-800 hidden md:inline">
+                {userTickets.length} active
+              </span>
             </div>
           )}
         </div>
 
-        {/* Multiple Bookings Switcher (if user has multiple tickets) */}
-        {userTickets.length > 1 && (
-          <div className="space-y-1.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Switch Active Booking:
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {userTickets.map((t) => {
-                const isSelected = activeTicket?.ticketId === t.ticketId
-                return (
-                  <button
-                    key={t.ticketId}
-                    type="button"
-                    onClick={() => handleSelectTicket(t)}
-                    className={`flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold border transition-all ${
-                      isSelected
-                        ? 'bg-amber-500/20 border-amber-500 text-amber-200 shadow-md shadow-amber-500/10 ring-1 ring-amber-400'
-                        : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700'
-                    }`}
-                  >
-                    <Ticket className="h-3.5 w-3.5 text-amber-400" />
-                    <span>{t.movieTitle}</span>
-                    <span className="text-[10px] text-zinc-500 font-mono">
-                      ({t.seats && t.seats.length > 0 ? t.seats.join(', ') : 'VIP'})
-                    </span>
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Active Pass Details & Seat Destination Selector */}
+        {/* Pass Details & Delivery Destination */}
         {activeTicket ? (
-          <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <div>
-                <span className="font-bold text-white text-sm">{activeTicket.movieTitle}</span>
-                <span className="text-zinc-500 mx-2">•</span>
-                <span className="text-zinc-400">{activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}</span>
-                <span className="text-zinc-500 mx-2">•</span>
-                <span className="text-zinc-400">{activeTicket.showTime || 'Today'}</span>
+          <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+            {/* Screening Details: 7 columns */}
+            <div className="lg:col-span-7 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-base font-bold text-white tracking-tight">{activeTicket.movieTitle}</span>
                 {activeTicket.format && (
-                  <span className="ml-2 rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] font-mono text-purple-300 border border-purple-500/30">
+                  <span className="rounded-md bg-purple-500/20 px-2 py-0.5 text-[10px] font-mono font-semibold text-purple-300 border border-purple-500/30">
                     {activeTicket.format}
                   </span>
                 )}
+                <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300 border border-zinc-700">
+                  {activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}
+                </span>
+                <span className="text-xs text-zinc-400">
+                  • {activeTicket.showTime || '7:30 PM'}
+                </span>
               </div>
-              <div className="text-xs text-zinc-400">
-                Current Delivery Target: <strong className="text-amber-400 font-mono">{deliverySeat}</strong>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                <span>Reserved Seats:</span>
+                <span className="font-mono font-semibold text-amber-300">
+                  {activeTicket.seats && activeTicket.seats.length > 0 ? activeTicket.seats.join(', ') : 'VIP Reserved'}
+                </span>
+                <span className="text-zinc-600">|</span>
+                <span>Current Destination:</span>
+                <span className="font-mono text-emerald-400 font-semibold">{deliverySeat}</span>
               </div>
             </div>
 
-            <div className="space-y-1.5 pt-1">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 block">
-                Select Delivery Destination for this Order:
-              </label>
-              <div className="flex flex-wrap gap-2">
+            {/* Delivery Destination Segmented Control: 5 columns */}
+            <div className="lg:col-span-5 flex flex-col gap-1.5 lg:items-end">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                Deliver Concessions To:
+              </span>
+              <div className="flex flex-wrap gap-1.5">
                 {activeTicket.seats && activeTicket.seats.length > 1 && (
                   <button
                     type="button"
@@ -1754,14 +1770,14 @@ function ConcessionsContent() {
                         `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seats ${activeTicket.seats.join(', ')}`
                       )
                     }
-                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold border transition ${
+                    className={`rounded-lg px-2.5 py-1 text-xs font-semibold border transition ${
                       deliverySeat ===
                       `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seats ${activeTicket.seats.join(', ')}`
                         ? 'bg-amber-500 text-black border-amber-400 font-bold shadow-sm shadow-amber-500/30'
-                        : 'bg-zinc-800 text-zinc-300 border-zinc-700 hover:bg-zinc-700 hover:text-white'
+                        : 'bg-zinc-800/80 text-zinc-300 border-zinc-700/80 hover:bg-zinc-700 hover:text-white'
                     }`}
                   >
-                    👥 All Booked Seats ({activeTicket.seats.join(', ')})
+                    All Seats ({activeTicket.seats.join(', ')})
                   </button>
                 )}
 
@@ -1774,13 +1790,13 @@ function ConcessionsContent() {
                         key={seat}
                         type="button"
                         onClick={() => handleSelectSeatDestination(fullTarget)}
-                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold border transition ${
+                        className={`rounded-lg px-2.5 py-1 text-xs font-semibold border transition ${
                           isSelected
                             ? 'bg-amber-500 text-black border-amber-400 font-bold shadow-sm shadow-amber-500/30'
-                            : 'bg-zinc-800 text-zinc-300 border-zinc-700 hover:bg-zinc-700 hover:text-white'
+                            : 'bg-zinc-800/80 text-zinc-300 border-zinc-700/80 hover:bg-zinc-700 hover:text-white'
                         }`}
                       >
-                        💺 Seat {seat}
+                        Seat {seat}
                       </button>
                     )
                   })}
@@ -1788,21 +1804,21 @@ function ConcessionsContent() {
                 <button
                   type="button"
                   onClick={() => handleSelectSeatDestination('Express VIP Pickup Counter')}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold border transition ${
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold border transition ${
                     deliverySeat === 'Express VIP Pickup Counter'
                       ? 'bg-amber-500 text-black border-amber-400 font-bold shadow-sm shadow-amber-500/30'
-                      : 'bg-zinc-800 text-zinc-300 border-zinc-700 hover:bg-zinc-700 hover:text-white'
+                      : 'bg-zinc-800/80 text-zinc-300 border-zinc-700/80 hover:bg-zinc-700 hover:text-white'
                   }`}
                 >
-                  🛎️ Express VIP Pickup Counter
+                  VIP Counter
                 </button>
               </div>
             </div>
           </div>
         ) : (
-          <div className="flex items-center justify-between text-xs text-zinc-400 p-3 rounded-xl bg-zinc-900 border border-zinc-800">
+          <div className="mt-4 flex items-center justify-between text-xs text-zinc-400 p-3 rounded-xl bg-zinc-900 border border-zinc-800">
             <span>No active tickets found in session. Destination defaults to Express VIP Counter.</span>
-            <Link href="/booking" className="text-purple-400 hover:underline font-semibold">
+            <Link href="/booking" className="text-amber-400 hover:underline font-semibold">
               Book Tickets First &rarr;
             </Link>
           </div>
