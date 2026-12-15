@@ -69,6 +69,14 @@ public class PromoServiceImpl implements PromoService {
     }
 
     @Override
+    public List<PromoDefinition> listAllPromos() {
+        String sql = "SELECT promo_code, title, description, rule_ast_json, action_type, action_value, " +
+                     "stackable, exclusive_group, max_global_uses, used_count, active, created_at " +
+                     "FROM promotions ORDER BY promo_code";
+        return jdbcTemplate.query(sql, rowMapper);
+    }
+
+    @Override
     public PromoEvaluationResult evaluate(PromoEvaluationRequest request) {
         List<PromoDefinition> candidates = fetchCandidates(request.promoCode());
         return stackingResolver.resolve(candidates, request);
@@ -120,6 +128,23 @@ public class PromoServiceImpl implements PromoService {
                 promo.active()
         );
 
+        String selectSql = "SELECT promo_code, title, description, rule_ast_json, action_type, action_value, " +
+                           "stackable, exclusive_group, max_global_uses, used_count, active, created_at " +
+                           "FROM promotions WHERE promo_code = ?";
+        return jdbcTemplate.queryForObject(selectSql, rowMapper, code);
+    }
+
+    @Override
+    @Transactional
+    public PromoDefinition togglePromo(String promoCode) {
+        String code = promoCode != null ? promoCode.trim().toUpperCase(Locale.ROOT) : "";
+        int updated = jdbcTemplate.update(
+                "UPDATE promotions SET active = NOT active WHERE promo_code = ?",
+                code
+        );
+        if (updated == 0) {
+            throw new IllegalArgumentException("Promo code not found: " + code);
+        }
         String selectSql = "SELECT promo_code, title, description, rule_ast_json, action_type, action_value, " +
                            "stackable, exclusive_group, max_global_uses, used_count, active, created_at " +
                            "FROM promotions WHERE promo_code = ?";

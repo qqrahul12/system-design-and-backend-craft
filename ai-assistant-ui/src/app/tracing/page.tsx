@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { telemetryService, authService, type UserPersona, Permissions, rbacPolicyEngine } from '@/services'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
+import { OutboxMonitorPanel } from '@/components/tracing/OutboxMonitorPanel'
 
 interface TraceSpan {
   traceId: string
@@ -337,6 +338,9 @@ export default function TracingPage() {
           )}
         </div>
       </div>
+
+      {/* Transactional Outbox & SKIP LOCKED Relay Monitor */}
+      <OutboxMonitorPanel />
     </div>
   )
 }

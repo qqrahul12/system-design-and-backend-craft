@@ -1055,11 +1055,17 @@ REASON: <1 sentence why it matches>`
     const fallbackAudName = (selectedCinema.screens && selectedCinema.screens[0]?.name) || 'Auditorium'
     const auditorium = `${selectedFormat} (${selectedCinema.shortName} • ${selectedMovie.auditorium || fallbackAudName})`
 
+    const checkoutKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `chk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
     try {
       if (paymentMethod === 'WALLET') {
         const wTxn = await walletService.pay(
           totalAmount,
-          `${selectedMovie.title} (${selectedSeats.join(', ')})`
+          `${selectedMovie.title} (${selectedSeats.join(', ')})`,
+          `wallet-${checkoutKey}`
         )
         if (wTxn) {
           setWalletBalance(wTxn.balanceAfter)
@@ -1074,17 +1080,20 @@ REASON: <1 sentence why it matches>`
           ? promoEngine.evaluation.appliedPromos[0]
           : undefined
 
-      const ticket = await ticketService.issueTicket({
-        movieTitle: selectedMovie.title,
-        showTime,
-        format: selectedFormat,
-        auditorium,
-        seats: selectedSeats,
-        totalPaid: totalAmount,
-        promoCode: appliedPromoCode,
-        promoAlreadyApplied: Boolean(appliedPromoCode),
-        originalSubtotal: priceBreakdown.total,
-      })
+      const ticket = await ticketService.issueTicket(
+        {
+          movieTitle: selectedMovie.title,
+          showTime,
+          format: selectedFormat,
+          auditorium,
+          seats: selectedSeats,
+          totalPaid: totalAmount,
+          promoCode: appliedPromoCode,
+          promoAlreadyApplied: Boolean(appliedPromoCode),
+          originalSubtotal: priceBreakdown.total,
+        },
+        `ticket-${checkoutKey}`
+      )
 
       if (ticket) {
         playSound('success')

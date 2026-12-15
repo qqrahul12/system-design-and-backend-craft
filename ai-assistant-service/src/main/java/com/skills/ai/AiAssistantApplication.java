@@ -2,6 +2,7 @@ package com.skills.ai;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
  * Entry point for the AI Assistant Service.
@@ -9,6 +10,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * <p>Spring Boot Application scanning both CineMind AI core services (com.skills.ai)
  * and payment-service's Resilience4j circuit breaker clients (com.payment).</p>
  */
+@EnableScheduling
 @SpringBootApplication(scanBasePackages = {"com.skills.ai", "com.payment"})
 public class AiAssistantApplication {
 

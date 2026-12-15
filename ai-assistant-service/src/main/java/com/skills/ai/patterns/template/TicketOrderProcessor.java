@@ -1,5 +1,6 @@
 package com.skills.ai.patterns.template;
 
+import com.skills.ai.outbox.OutboxService;
 import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
 import com.skills.ai.patterns.adapter.PaymentGatewayAdapter;
 import com.skills.ai.patterns.adapter.PaymentResult;
@@ -7,6 +8,9 @@ import com.skills.ai.patterns.strategy.PricingEngine;
 import com.skills.ai.promo.PromoEvaluationRequest;
 import com.skills.ai.promo.PromoEvaluationResult;
 import com.skills.ai.promo.PromoService;
+import com.skills.ai.telemetry.TraceCollectorService;
+import com.skills.ai.telemetry.TraceRecord;
+import com.skills.ai.telemetry.TraceSpan;
 import com.skills.ai.ticket.DigitalTicket;
 import com.skills.ai.ticket.TicketService;
 import lombok.extern.slf4j.Slf4j;
@@ -28,6 +32,12 @@ public class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderPro
     private final PaymentAdapterRegistry adapterRegistry;
     private final PricingEngine pricingEngine;
     private final PromoService promoService;
+
+    @Autowired(required = false)
+    private OutboxService outboxService;
+
+    @Autowired(required = false)
+    private TraceCollectorService traceCollectorService;
 
     public record TicketBookingRequest(
             String movieTitle,
@@ -139,6 +149,33 @@ public class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderPro
         if (lockToken != null) {
             ticketService.releaseSeatLock(lockToken);
             log.info("[TicketOrderProcessor] Released distributed seat lock due to order failure: token={}", lockToken);
+        }
+        String sagaId = "SAGA-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        if (outboxService != null) {
+            outboxService.enqueueEvent(
+                    "SAGA",
+                    sagaId,
+                    "SAGA_COMPENSATED",
+                    "usr-guest-anon",
+                    java.util.Map.of("movieTitle", request.movieTitle(), "summary", "Released lock " + lockToken + ": " + error.getMessage()),
+                    "SAGA:" + sagaId
+            );
+        }
+        if (traceCollectorService != null) {
+            String traceId = "tr-" + UUID.randomUUID().toString().substring(0, 8);
+            traceCollectorService.recordTrace(new TraceRecord(
+                    traceId,
+                    "TicketOrderProcessor:SagaRollback",
+                    java.time.Instant.now(),
+                    8L,
+                    "COMPENSATED",
+                    1,
+                    List.of(new TraceSpan(
+                            traceId, "sp-rollback-1", null, "ReleaseSeatLock", "TicketOrderProcessor",
+                            java.time.Instant.now(), 8L, "OK",
+                            java.util.Map.of("lockToken", String.valueOf(lockToken), "error", String.valueOf(error.getMessage()))
+                    ))
+            ));
         }
     }
 }

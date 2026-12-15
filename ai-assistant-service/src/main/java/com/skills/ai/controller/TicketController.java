@@ -1,12 +1,17 @@
 package com.skills.ai.controller;
 
 import com.skills.ai.auth.AuthService;
+import com.skills.ai.idempotency.IdempotentPayment;
+import com.skills.ai.outbox.OutboxService;
 import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
 import com.skills.ai.patterns.adapter.PaymentGatewayAdapter;
 import com.skills.ai.patterns.adapter.PaymentResult;
 import com.skills.ai.promo.PromoEvaluationRequest;
 import com.skills.ai.promo.PromoEvaluationResult;
 import com.skills.ai.promo.PromoService;
+import com.skills.ai.telemetry.TraceCollectorService;
+import com.skills.ai.telemetry.TraceRecord;
+import com.skills.ai.telemetry.TraceSpan;
 import com.skills.ai.ticket.DigitalTicket;
 import com.skills.ai.ticket.TicketService;
 import lombok.RequiredArgsConstructor;
@@ -39,6 +44,12 @@ public class TicketController {
 
     @Autowired(required = false)
     private PromoService promoService;
+
+    @Autowired(required = false)
+    private OutboxService outboxService;
+
+    @Autowired(required = false)
+    private TraceCollectorService traceCollectorService;
 
     @GetMapping
     public List<DigitalTicket> listTickets() {
@@ -97,6 +108,7 @@ public class TicketController {
         return ResponseEntity.ok(Map.of("released", released, "lockToken", lockToken != null ? lockToken : ""));
     }
 
+    @IdempotentPayment
     @PostMapping("/issue")
     public DigitalTicket issueTicket(@RequestBody Map<String, Object> req) {
         String movie = (String) req.get("movieTitle");
@@ -144,6 +156,7 @@ public class TicketController {
                 return ticketService.issueTicket(movie, showTime, format, auditorium, seats, amount, issuedAt);
             } catch (Exception e) {
                 adapter.refundPayment(payment.transactionId(), amount, "Automated rollback: ticket issuance failed for " + movie);
+                recordSagaCompensation(movie, seats, amount, e.getMessage());
                 throw e;
             }
         }
@@ -180,5 +193,43 @@ public class TicketController {
             ));
         }
         return ResponseEntity.notFound().build();
+    }
+
+    private void recordSagaCompensation(String movie, List<String> seats, double amount, String reason) {
+        String userId = authService.getCurrentUser() != null ? authService.getCurrentUser().userId() : "usr-guest-anon";
+        String ref = "SAGA-" + java.util.UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        if (outboxService != null) {
+            outboxService.enqueueEvent(
+                    "SAGA",
+                    ref,
+                    "SAGA_COMPENSATED",
+                    userId,
+                    Map.of("movieTitle", movie, "seats", seats, "refundedAmount", amount,
+                           "summary", String.format("Compensated $%.2f refund for %s (%s): %s", amount, movie, String.join(", ", seats), reason)),
+                    "SAGA_COMPENSATED:" + ref
+            );
+        }
+        if (traceCollectorService != null) {
+            String traceId = "tr-" + java.util.UUID.randomUUID().toString().substring(0, 8);
+            traceCollectorService.recordTrace(new TraceRecord(
+                    traceId,
+                    "SagaCompensation:TicketRollback",
+                    java.time.Instant.now(),
+                    14L,
+                    "COMPENSATED",
+                    1,
+                    List.of(new TraceSpan(
+                            traceId,
+                            "sp-saga-1",
+                            null,
+                            "CompensatePayment & ReleaseLock",
+                            "TicketController/Saga",
+                            java.time.Instant.now(),
+                            14L,
+                            "OK",
+                            Map.of("movie", movie, "refunded", amount, "reason", String.valueOf(reason))
+                    ))
+            ));
+        }
     }
 }

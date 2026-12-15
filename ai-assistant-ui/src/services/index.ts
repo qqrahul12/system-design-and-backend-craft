@@ -15,3 +15,4 @@ export * from './rbacRegistry';
 export * from './remoteConfigService';
 export * from './remoteConfigBridge';
 export * from './promoService';
+export * from './notificationService';

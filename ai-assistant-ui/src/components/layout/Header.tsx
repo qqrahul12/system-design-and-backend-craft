@@ -18,6 +18,7 @@ import {
 import { authService, walletService } from '@/services'
 import { rbacPolicyEngine, Permissions } from '@/services/rbacRegistry'
 import { getPageMetadata } from '@/config'
+import { NotificationBell } from './NotificationBell'
 
 const API_BASE =
   typeof window !== 'undefined'
@@ -131,6 +132,9 @@ export default function Header() {
           </span>
           <span className="text-[11px] font-medium">Online</span>
         </div>
+
+        {/* RBAC-Gated Live Outbox Notifications (hidden for Anonymous Guests) */}
+        <NotificationBell isAuthenticated={isAuthenticated} />
 
         {/* User Account Menu Pod OR Sign In Button */}
         {isAuthenticated ? (

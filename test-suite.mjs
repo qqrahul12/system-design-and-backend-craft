@@ -1234,6 +1234,136 @@ async function runTestSuite() {
     }
   });
 
+  await test('Admin Promo List & Toggle RBAC Gate (GET /api/v1/promos & PATCH /toggle)', async () => {
+    const guestRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/promos',
+      method: 'GET',
+      headers: { 'X-Role': 'STANDARD_GUEST' },
+    });
+    if (guestRes.statusCode !== 403 && guestRes.statusCode !== 401) {
+      throw new Error(`Expected 401/403 for guest promo list, got ${guestRes.statusCode}`);
+    }
+    const adminRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/promos',
+      method: 'GET',
+    });
+    if (adminRes.statusCode !== 200) throw new Error(`Expected 200 for EXECUTIVE_ADMIN, got ${adminRes.statusCode}`);
+  });
+
+  // 14. @IdempotentPayment AOP, Transactional Outbox (SKIP LOCKED) & Notifications RBAC
+  console.log('\n--- 14. Idempotency AOP, Transactional Outbox & Notifications ---');
+  await test('AOP @IdempotentPayment deduplicates repeated wallet topup (Idempotency-Key)', async () => {
+    const idempKey = `test-idemp-${Date.now()}`;
+    const payload = JSON.stringify({ amount: 5.0, paymentMethod: 'IdempotencyTest' });
+    const first = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/wallet/topup',
+      method: 'POST',
+      headers: {
+        'Idempotency-Key': idempKey,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+      },
+    }, payload);
+    if (first.statusCode !== 200) throw new Error(`First topup failed: ${first.statusCode}`);
+    const firstBody = JSON.parse(first.body);
+
+    const replay = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/wallet/topup',
+      method: 'POST',
+      headers: {
+        'Idempotency-Key': idempKey,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+      },
+    }, payload);
+    if (replay.statusCode !== 200) throw new Error(`Replay topup failed: ${replay.statusCode}`);
+    const replayBody = JSON.parse(replay.body);
+    if (replayBody.txnId !== firstBody.txnId || replayBody.balanceAfter !== firstBody.balanceAfter) {
+      throw new Error(`Idempotency replay mismatch: first=${first.body}, replay=${replay.body}`);
+    }
+  });
+
+  await test('Notifications RBAC & Outbox Dispatch (401 for ANONYMOUS, 200 for Authenticated)', async () => {
+    const anonRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/notifications',
+      method: 'GET',
+      headers: { 'X-Role': 'ANONYMOUS' },
+    });
+    if (anonRes.statusCode !== 401 && anonRes.statusCode !== 403) {
+      throw new Error(`Expected 401/403 for ANONYMOUS notifications, got ${anonRes.statusCode}`);
+    }
+
+    // Allow OutboxRelayWorker (2s delay) to dispatch the ticket/wallet outbox events
+    await new Promise((r) => setTimeout(r, 2500));
+    const userRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/notifications',
+      method: 'GET',
+    });
+    if (userRes.statusCode !== 200) throw new Error(`Expected 200 for authenticated notifications, got ${userRes.statusCode}`);
+    const list = JSON.parse(userRes.body);
+    if (!Array.isArray(list)) throw new Error('Expected notifications array');
+  });
+
+  await test('Notifications SSE Stream Header (/api/v1/notifications/stream)', async () => {
+    await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: 8080,
+          path: '/api/v1/notifications/stream',
+          method: 'GET',
+          headers: { 'X-Role': 'EXECUTIVE_ADMIN' },
+          timeout: 5000,
+        },
+        (res) => {
+          const ct = res.headers['content-type'] || '';
+          res.destroy();
+          if (res.statusCode === 200 && ct.includes('text/event-stream')) resolve();
+          else reject(new Error(`Unexpected SSE response: ${res.statusCode} ${ct}`));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  });
+
+  await test('Outbox Relay Monitor RBAC Gate (403 for PATRON, 200 for EXECUTIVE_ADMIN on /api/v1/outbox/events)', async () => {
+    const patronRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/outbox/events',
+      method: 'GET',
+      headers: { 'X-Role': 'VIP_PATRON' },
+    });
+    if (patronRes.statusCode !== 403 && patronRes.statusCode !== 401) {
+      throw new Error(`Expected 401/403 for VIP_PATRON outbox monitor, got ${patronRes.statusCode}`);
+    }
+
+    const adminRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/outbox/events',
+      method: 'GET',
+    });
+    if (adminRes.statusCode !== 200) throw new Error(`Expected 200 for EXECUTIVE_ADMIN outbox monitor, got ${adminRes.statusCode}`);
+    const list = JSON.parse(adminRes.body);
+    if (!Array.isArray(list) || list.length === 0) {
+      throw new Error(`Expected non-empty outbox_events list, got ${adminRes.body}`);
+    }
+  });
+
   console.log('\n====================================================');
   console.log(`🎯 Test Results: ${passed}/${total} Passed (${Math.round((passed / total) * 100)}%)`);
   console.log('====================================================');

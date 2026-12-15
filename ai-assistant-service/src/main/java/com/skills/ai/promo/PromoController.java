@@ -25,6 +25,12 @@ public class PromoController {
         return promoService.listActivePromos();
     }
 
+    @GetMapping
+    public List<PromoDefinition> listAllPromos() {
+        authService.requirePermission("ADMIN_ACCESS");
+        return promoService.listAllPromos();
+    }
+
     @PostMapping("/evaluate")
     public ResponseEntity<PromoEvaluationResult> evaluatePromos(@RequestBody PromoEvaluationRequest request) {
         String effectiveRole = (request.userRole() != null && !request.userRole().isBlank())
@@ -47,6 +53,16 @@ public class PromoController {
             return ResponseEntity.status(HttpStatus.CREATED).body(promoService.createPromo(promo));
         } catch (IllegalArgumentException ex) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, ex.getMessage());
+        }
+    }
+
+    @PatchMapping("/{code}/toggle")
+    public ResponseEntity<PromoDefinition> togglePromo(@PathVariable("code") String code) {
+        authService.requirePermission("ADMIN_ACCESS");
+        try {
+            return ResponseEntity.ok(promoService.togglePromo(code));
+        } catch (IllegalArgumentException ex) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, ex.getMessage());
         }
     }
 }

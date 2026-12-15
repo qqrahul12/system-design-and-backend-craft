@@ -32,6 +32,7 @@ import {
 import { adminService, movieService, authService, remoteConfigService, hydrateRemoteConfig, SystemConfigDetail, Permissions, rbacPolicyEngine } from '@/services'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
+import { AdminPromosTab } from '@/components/admin/AdminPromosTab'
 
 const API_BASE =
   typeof window !== 'undefined'
@@ -224,7 +225,7 @@ function parseBriefingPayload(data: any): ExecutiveBriefing {
 }
 
 export default function AdminPage() {
-  const [activeTab, setActiveTab] = useState<'overview' | 'catalog' | 'trends' | 'predictions' | 'config'>('overview')
+  const [activeTab, setActiveTab] = useState<'overview' | 'catalog' | 'trends' | 'predictions' | 'config' | 'promos'>('overview')
   const [movies, setMovies] = useState<Movie[]>([])
   const [analytics, setAnalytics] = useState<AnalyticsData | null>(null)
   const [remoteConfigs, setRemoteConfigs] = useState<SystemConfigDetail[]>([])
@@ -979,6 +980,18 @@ export default function AdminPage() {
           <Sliders className="h-4 w-4 text-emerald-400" />
           Remote Config Bridge
         </button>
+
+        <button
+          onClick={() => setActiveTab('promos')}
+          className={`flex items-center gap-2 border-b-2 px-5 py-3 text-sm font-semibold transition-colors ${
+            activeTab === 'promos'
+              ? 'border-purple-500 text-purple-400'
+              : 'border-transparent text-zinc-400 hover:text-white'
+          }`}
+        >
+          <Sparkles className="h-4 w-4 text-purple-400" />
+          AST Promotions
+        </button>
       </div>
 
       {/* Tab 1: Overview & KPIs */}
@@ -1615,6 +1628,11 @@ export default function AdminPage() {
             )}
           </div>
         </div>
+      )}
+
+      {/* Tab 6: AST Promotions Manager */}
+      {activeTab === 'promos' && (
+        <AdminPromosTab onNotify={showNotice} />
       )}
 
       {/* Tab 5: Remote Config Bridge */}

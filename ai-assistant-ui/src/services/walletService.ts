@@ -37,11 +37,19 @@ export function formatCurrency(amount: number, currency = 'USD'): string {
 export const walletService = {
   getWalletSummary: (): Promise<WalletSummary> => apiClient.get<WalletSummary>('/api/v1/wallet'),
 
-  topUp: (amount: number, paymentMethod: string): Promise<WalletTransaction> =>
-    apiClient.post<WalletTransaction>('/api/v1/wallet/topup', { amount, paymentMethod }),
+  topUp: (amount: number, paymentMethod: string, idempotencyKey?: string): Promise<WalletTransaction> =>
+    apiClient.post<WalletTransaction>(
+      '/api/v1/wallet/topup',
+      { amount, paymentMethod },
+      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined
+    ),
 
-  pay: (amount: number, description: string): Promise<WalletTransaction> =>
-    apiClient.post<WalletTransaction>('/api/v1/wallet/pay', { amount, description }),
+  pay: (amount: number, description: string, idempotencyKey?: string): Promise<WalletTransaction> =>
+    apiClient.post<WalletTransaction>(
+      '/api/v1/wallet/pay',
+      { amount, description },
+      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined
+    ),
 
   setCurrency: (currency: string): Promise<WalletSummary> =>
     apiClient.post<WalletSummary>('/api/v1/wallet/currency', { currency }),

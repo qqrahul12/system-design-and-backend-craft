@@ -78,7 +78,12 @@ export const ticketService = {
     promoCode?: string;
     promoAlreadyApplied?: boolean;
     originalSubtotal?: number;
-  }): Promise<Ticket> => apiClient.post<Ticket>('/api/v1/tickets/issue', payload),
+  }, idempotencyKey?: string): Promise<Ticket> =>
+    apiClient.post<Ticket>(
+      '/api/v1/tickets/issue',
+      payload,
+      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined
+    ),
 
   validateTicket: (ticketId: string, qrToken: string): Promise<{ valid: boolean; code?: string; message: string; ticket?: any }> =>
     apiClient.post('/api/v1/tickets/validate', { ticketId, qrToken }),

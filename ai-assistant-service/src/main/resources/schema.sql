@@ -293,3 +293,43 @@ INSERT INTO promotions (promo_code, title, description, rule_ast_json, action_ty
 )
 ON CONFLICT (promo_code) DO NOTHING;
 
+-- 12. AOP Idempotency Records Table (fintech-engine pattern)
+CREATE TABLE IF NOT EXISTS idempotency_records (
+    idempotency_key VARCHAR(160) PRIMARY KEY,
+    request_hash VARCHAR(64) NOT NULL,
+    status VARCHAR(20) NOT NULL,
+    status_code INTEGER NOT NULL DEFAULT 200,
+    response_json TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 13. Transactional Outbox Events Table (multi-tenant-notification-service SKIP LOCKED pattern)
+CREATE TABLE IF NOT EXISTS outbox_events (
+    event_id VARCHAR(64) PRIMARY KEY,
+    aggregate_type VARCHAR(50) NOT NULL,
+    aggregate_id VARCHAR(120) NOT NULL,
+    event_type VARCHAR(60) NOT NULL,
+    user_id VARCHAR(80) NOT NULL,
+    payload_json TEXT NOT NULL,
+    idempotency_key VARCHAR(160) UNIQUE NOT NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_attempt_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    processed_at TIMESTAMP WITH TIME ZONE
+);
+
+-- 14. Multi-Channel User Notifications Table (RBAC user-scoped)
+CREATE TABLE IF NOT EXISTS notifications (
+    notification_id VARCHAR(64) PRIMARY KEY,
+    user_id VARCHAR(80) NOT NULL,
+    channel VARCHAR(30) NOT NULL,
+    title VARCHAR(180) NOT NULL,
+    message TEXT NOT NULL,
+    event_type VARCHAR(60) NOT NULL,
+    reference_id VARCHAR(120),
+    is_read BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+

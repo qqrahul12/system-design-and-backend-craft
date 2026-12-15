@@ -2,6 +2,8 @@ package com.skills.ai.ticket;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.skills.ai.auth.AuthService;
+import com.skills.ai.outbox.OutboxService;
 import com.skills.ai.persistence.queries.TicketSqlQueries;
 import com.skills.ai.util.JsonUtils;
 import lombok.extern.slf4j.Slf4j;
@@ -45,6 +47,12 @@ public class TicketServiceImpl implements TicketService {
     private final TicketSignatureService signatureService;
     private final ObjectMapper objectMapper;
     private final Map<String, SeatLock> activeLocks = new ConcurrentHashMap<>();
+
+    @Autowired(required = false)
+    private OutboxService outboxService;
+
+    @Autowired(required = false)
+    private AuthService authService;
 
     private final Sinks.Many<Map<String, Object>> seatEventSink =
             Sinks.many().multicast().onBackpressureBuffer();
@@ -354,6 +362,26 @@ public class TicketServiceImpl implements TicketService {
                 "ticketId", ticketId,
                 "timestamp", issueTime.toString()
         ));
+
+        if (outboxService != null) {
+            String userId = (authService != null && authService.getCurrentUser() != null)
+                    ? authService.getCurrentUser().userId()
+                    : "usr-guest-anon";
+            outboxService.enqueueEvent(
+                    "TICKET",
+                    ticketId,
+                    "TICKET_ISSUED",
+                    userId,
+                    Map.of(
+                            "ticketId", ticketId,
+                            "movieTitle", safeTitle,
+                            "seats", safeSeats,
+                            "totalPaid", totalPaid,
+                            "summary", String.format("%s (%s) • Seats %s • $%.2f", safeTitle, formatVal, String.join(", ", safeSeats), totalPaid)
+                    ),
+                    "TICKET_ISSUED:" + ticketId
+            );
+        }
         return ticket;
     }
 
