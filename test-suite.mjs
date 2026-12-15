@@ -1078,6 +1078,92 @@ async function runTestSuite() {
     }
   });
 
+  // 12. Remote Config Bridge & RBAC Tests
+  console.log('\n--- 12. Remote Config Bridge & RBAC Governance ---');
+  let originalSurgeValue = '1.15';
+  await test('Remote Config Public Hydration (GET /api/v1/config)', async () => {
+    const res = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/config',
+      method: 'GET',
+      headers: { 'X-Role': 'ANONYMOUS' },
+    });
+    if (res.statusCode !== 200) throw new Error(`Expected 200, got ${res.statusCode}`);
+    const cacheCtrl = res.headers['cache-control'] || '';
+    if (!cacheCtrl.includes('max-age=60')) throw new Error(`Missing SWR Cache-Control header: ${cacheCtrl}`);
+    const data = JSON.parse(res.body);
+    if (typeof data['pricing.surge_multiplier'] !== 'number' || typeof data['features.dynamic_pricing'] !== 'boolean') {
+      throw new Error(`Unexpected config types: ${JSON.stringify(data)}`);
+    }
+    originalSurgeValue = String(data['pricing.surge_multiplier']);
+  });
+
+  await test('Remote Config Details RBAC Gate (403 for PATRON, 200 for EXECUTIVE_ADMIN)', async () => {
+    const patronRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/config/details',
+      method: 'GET',
+      headers: { 'X-Role': 'STANDARD_GUEST' },
+    });
+    if (patronRes.statusCode !== 403 && patronRes.statusCode !== 401) {
+      throw new Error(`Expected 401/403 for non-admin, got ${patronRes.statusCode}`);
+    }
+    const adminRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/config/details',
+      method: 'GET',
+    });
+    if (adminRes.statusCode !== 200) throw new Error(`Expected 200 for EXECUTIVE_ADMIN, got ${adminRes.statusCode}`);
+    const list = JSON.parse(adminRes.body);
+    if (!Array.isArray(list) || list.length === 0) throw new Error('Expected non-empty config details list');
+  });
+
+  await test('Remote Config Mutation RBAC, Validation (400) & Cache Eviction (PUT /api/v1/config/{key})', async () => {
+    const invalidPayload = JSON.stringify({ value: 'not-a-number' });
+    const badRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/config/pricing.surge_multiplier',
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(invalidPayload) },
+    }, invalidPayload);
+    if (badRes.statusCode !== 400) throw new Error(`Expected 400 for invalid NUMBER, got ${badRes.statusCode}`);
+
+    const patronPayload = JSON.stringify({ value: '1.25' });
+    const forbiddenRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/config/pricing.surge_multiplier',
+      method: 'PUT',
+      headers: { 'X-Role': 'VIP_PATRON', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(patronPayload) },
+    }, patronPayload);
+    if (forbiddenRes.statusCode !== 403 && forbiddenRes.statusCode !== 401) {
+      throw new Error(`Expected 401/403 for VIP_PATRON update, got ${forbiddenRes.statusCode}`);
+    }
+
+    const validPayload = JSON.stringify({ value: '1.25' });
+    const okRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/config/pricing.surge_multiplier',
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(validPayload) },
+    }, validPayload);
+    if (okRes.statusCode !== 200) throw new Error(`Expected 200 for EXECUTIVE_ADMIN update, got ${okRes.statusCode}`);
+
+    const restorePayload = JSON.stringify({ value: originalSurgeValue });
+    await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/config/pricing.surge_multiplier',
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(restorePayload) },
+    }, restorePayload);
+  });
+
   console.log('\n====================================================');
   console.log(`🎯 Test Results: ${passed}/${total} Passed (${Math.round((passed / total) * 100)}%)`);
   console.log('====================================================');

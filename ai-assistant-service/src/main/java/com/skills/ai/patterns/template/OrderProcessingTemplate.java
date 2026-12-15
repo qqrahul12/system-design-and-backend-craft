@@ -41,7 +41,8 @@ public abstract class OrderProcessingTemplate<TRequest, TArtifact> {
             double calculatedAmount = calculatePricing(request);
 
             // Step 4: Authorize and debit payment using the Adapter Pattern
-            PaymentResult payment = paymentAdapter.processPayment(orderRef, calculatedAmount, getPaymentDescription(request));
+            PaymentGatewayAdapter adapter = resolvePaymentAdapter(paymentMethod);
+            PaymentResult payment = adapter.processPayment(orderRef, calculatedAmount, getPaymentDescription(request));
             if (!payment.success()) {
                 throw new IllegalStateException("Payment authorization declined: " + payment.message());
             }
@@ -80,6 +81,10 @@ public abstract class OrderProcessingTemplate<TRequest, TArtifact> {
     protected abstract TArtifact generateArtifact(TRequest request, PaymentResult payment, String lockToken);
 
     protected abstract void publishLifecycleEvent(TArtifact artifact);
+
+    protected PaymentGatewayAdapter resolvePaymentAdapter(String paymentMethod) {
+        return paymentAdapter;
+    }
 
     protected void onFailureRollback(TRequest request, String lockToken, Exception error) {
         // Default hook for compensatory rollback

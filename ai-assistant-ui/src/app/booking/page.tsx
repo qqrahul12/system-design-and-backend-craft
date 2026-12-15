@@ -53,6 +53,7 @@ import {
   rbacPolicyEngine,
 } from '@/services'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import { useRemoteConfig } from '@/hooks/useRemoteConfig'
 import {
   SEAT_TIERS,
   type SeatTier,
@@ -101,8 +102,8 @@ const ROWS = AUDITORIUM_LAYOUT.rows as unknown as string[]
 const COLS_LEFT = AUDITORIUM_LAYOUT.colsLeft as unknown as number[]
 const COLS_RIGHT = AUDITORIUM_LAYOUT.colsRight as unknown as number[]
 
-function getFormatMultiplier(fmt: string): number {
-  if (fmt.includes('IMAX')) return 1.15
+function getFormatMultiplier(fmt: string, imaxSurgeMultiplier = 1.15): number {
+  if (fmt.includes('IMAX')) return imaxSurgeMultiplier
   if (fmt.includes('Dolby')) return 1.05
   return 1.0
 }
@@ -344,6 +345,13 @@ export default function BookingPage() {
       })
       .catch(() => {})
   }, [])
+
+  const { get: getRemoteConfig, isEnabled: isFeatureEnabled } = useRemoteConfig()
+  const dynamicPricingEnabled = isFeatureEnabled('features.dynamic_pricing', true)
+  const splitBillsEnabled = isFeatureEnabled('features.split_bills', true)
+  const remoteSurgeMultiplier = dynamicPricingEnabled
+    ? Number(getRemoteConfig<number>('pricing.surge_multiplier', 1.15)) || 1.15
+    : 1.0
 
   const [personas, setPersonas] = useState<any[]>([])
 
@@ -853,7 +861,7 @@ REASON: <1 sentence why it matches>`
       tierCounts[t]++
     })
 
-    const multiplier = getFormatMultiplier(selectedFormat)
+    const multiplier = getFormatMultiplier(selectedFormat, remoteSurgeMultiplier)
     let total = 0
     const items: { tier: SeatTier; name: string; count: number; unitPrice: number; subtotal: number }[] = []
 
@@ -872,7 +880,7 @@ REASON: <1 sentence why it matches>`
       }
     }
     return { items, total: Math.round(total * 100) / 100 }
-  }, [selectedSeats, selectedFormat])
+  }, [selectedSeats, selectedFormat, remoteSurgeMultiplier])
 
   const handleSelectMovie = async (movie: Movie, customShowtime?: string, customFormat?: string) => {
     setSelectedMovie(movie)
@@ -2142,7 +2150,7 @@ REASON: <1 sentence why it matches>`
                       const isAiPick = selectedMovie.suggestedSeats.includes(seatId)
                       const tier = getSeatTier(seatId)
                       const tierConfig = SEAT_TIERS[tier]
-                      const price = Math.round(tierConfig.basePrice * getFormatMultiplier(selectedFormat) * 100) / 100
+                      const price = Math.round(tierConfig.basePrice * getFormatMultiplier(selectedFormat, remoteSurgeMultiplier) * 100) / 100
 
                       return (
                         <button
@@ -2223,7 +2231,7 @@ REASON: <1 sentence why it matches>`
                       const isAiPick = selectedMovie.suggestedSeats.includes(seatId)
                       const tier = getSeatTier(seatId)
                       const tierConfig = SEAT_TIERS[tier]
-                      const price = Math.round(tierConfig.basePrice * getFormatMultiplier(selectedFormat) * 100) / 100
+                      const price = Math.round(tierConfig.basePrice * getFormatMultiplier(selectedFormat, remoteSurgeMultiplier) * 100) / 100
 
                       return (
                         <button
@@ -2442,14 +2450,16 @@ REASON: <1 sentence why it matches>`
                 Order Gourmet F&B ({bookingConfirmation.seats.length > 1 ? `Seats ${bookingConfirmation.seats.join(', ')}` : `Seat ${bookingConfirmation.seats[0]}`})
               </Link>
 
-              <button
-                type="button"
-                onClick={() => handleOpenSplitModal(bookingConfirmation)}
-                className="flex items-center justify-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-5 py-3 text-xs font-bold text-indigo-300 hover:bg-indigo-500/20 transition active:scale-95"
-              >
-                <Users className="h-4 w-4 text-indigo-400" />
-                Split Bill with Squad (SplitMoney)
-              </button>
+              {splitBillsEnabled && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenSplitModal(bookingConfirmation)}
+                  className="flex items-center justify-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-5 py-3 text-xs font-bold text-indigo-300 hover:bg-indigo-500/20 transition active:scale-95"
+                >
+                  <Users className="h-4 w-4 text-indigo-400" />
+                  Split Bill with Squad (SplitMoney)
+                </button>
+              )}
             </div>
           </div>
         )}

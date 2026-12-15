@@ -1,7 +1,9 @@
 package com.skills.ai.patterns.template;
 
 import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
+import com.skills.ai.patterns.adapter.PaymentGatewayAdapter;
 import com.skills.ai.patterns.adapter.PaymentResult;
+import com.skills.ai.patterns.strategy.PricingEngine;
 import com.skills.ai.ticket.DigitalTicket;
 import com.skills.ai.ticket.TicketService;
 import lombok.extern.slf4j.Slf4j;
@@ -19,6 +21,8 @@ import java.util.UUID;
 public class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderProcessor.TicketBookingRequest, DigitalTicket> {
 
     private final TicketService ticketService;
+    private final PaymentAdapterRegistry adapterRegistry;
+    private final PricingEngine pricingEngine;
 
     public record TicketBookingRequest(
             String movieTitle,
@@ -29,9 +33,15 @@ public class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderPro
             double basePrice
     ) {}
 
-    public TicketOrderProcessor(PaymentAdapterRegistry adapterRegistry, TicketService ticketService) {
+    public TicketOrderProcessor(
+            PaymentAdapterRegistry adapterRegistry,
+            TicketService ticketService,
+            PricingEngine pricingEngine
+    ) {
         super(adapterRegistry.getAdapter("WALLET"));
+        this.adapterRegistry = adapterRegistry;
         this.ticketService = ticketService;
+        this.pricingEngine = pricingEngine;
     }
 
     @Override
@@ -56,9 +66,14 @@ public class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderPro
     }
 
     @Override
+    protected PaymentGatewayAdapter resolvePaymentAdapter(String paymentMethod) {
+        String resolved = (paymentMethod == null || paymentMethod.isBlank()) ? "WALLET" : paymentMethod;
+        return adapterRegistry.getAdapter(resolved);
+    }
+
+    @Override
     protected double calculatePricing(TicketBookingRequest request) {
-        double multiplier = request.format() != null && request.format().toUpperCase().contains("IMAX") ? 1.25 : 1.0;
-        return Math.round(request.basePrice() * multiplier * 100.0) / 100.0;
+        return pricingEngine.computeTicketPrice(request.basePrice(), request.format(), false);
     }
 
     @Override

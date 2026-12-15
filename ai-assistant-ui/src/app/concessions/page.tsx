@@ -48,6 +48,7 @@ import {
   rbacPolicyEngine,
 } from '@/services'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import { useRemoteConfig } from '@/hooks/useRemoteConfig'
 import { FNB_CATEGORIES, DIETARY_OPTIONS, POS_DISCOUNT_PRESETS, QUICK_CASH_TENDERS } from '@/config'
 
 const API_BASE =
@@ -97,6 +98,10 @@ function ConcessionsContent() {
   const movieParam = searchParams.get('movie')
   const seatsParam = searchParams.get('seats')
   const auditoriumParam = searchParams.get('auditorium')
+  const { get: getRemoteConfig, isEnabled: isFeatureEnabled } = useRemoteConfig()
+  const inSeatDeliveryEnabled = isFeatureEnabled('features.in_seat_delivery', true)
+  const splitBillsEnabled = isFeatureEnabled('features.split_bills', true)
+  const cashTenderPresets = getRemoteConfig<number[]>('concessions.tenders', [...QUICK_CASH_TENDERS])
 
   const [menu, setMenu] = useState<ConcessionItem[]>([])
   const [combos, setCombos] = useState<ConcessionCombo[]>([])
@@ -1394,7 +1399,7 @@ function ConcessionsContent() {
                       <div className="flex items-center justify-between text-zinc-400">
                         <span>Quick Tender:</span>
                         <div className="flex gap-1">
-                          {[10, 20, 50, 100].map((amt) => (
+                          {(Array.isArray(cashTenderPresets) && cashTenderPresets.length > 0 ? cashTenderPresets : QUICK_CASH_TENDERS).map((amt) => (
                             <button
                               key={amt}
                               type="button"
@@ -1582,13 +1587,15 @@ function ConcessionsContent() {
                 <Ticket className="h-3.5 w-3.5" /> View Pass Wallet
               </Link>
 
-              <button
-                type="button"
-                onClick={() => handleOpenSplitModal(activeOrder)}
-                className="flex items-center gap-1.5 rounded-xl bg-indigo-600/30 border border-indigo-500/40 px-3 py-1 text-xs font-semibold text-indigo-300 hover:bg-indigo-600/40 transition active:scale-95"
-              >
-                <Users className="h-3.5 w-3.5 text-indigo-400" /> Split F&B Bill (SplitMoney)
-              </button>
+              {splitBillsEnabled && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenSplitModal(activeOrder)}
+                  className="flex items-center gap-1.5 rounded-xl bg-indigo-600/30 border border-indigo-500/40 px-3 py-1 text-xs font-semibold text-indigo-300 hover:bg-indigo-600/40 transition active:scale-95"
+                >
+                  <Users className="h-3.5 w-3.5 text-indigo-400" /> Split F&B Bill (SplitMoney)
+                </button>
+              )}
             </div>
           </div>
 
@@ -1762,7 +1769,7 @@ function ConcessionsContent() {
                 Deliver Concessions To:
               </span>
               <div className="flex flex-wrap gap-1.5">
-                {activeTicket.seats && activeTicket.seats.length > 1 && (
+                {inSeatDeliveryEnabled && activeTicket.seats && activeTicket.seats.length > 1 && (
                   <button
                     type="button"
                     onClick={() =>
@@ -1781,7 +1788,7 @@ function ConcessionsContent() {
                   </button>
                 )}
 
-                {activeTicket.seats &&
+                {inSeatDeliveryEnabled && activeTicket.seats &&
                   activeTicket.seats.map((seat) => {
                     const fullTarget = `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seat ${seat}`
                     const isSelected = deliverySeat === fullTarget

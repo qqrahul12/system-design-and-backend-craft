@@ -36,6 +36,7 @@ import { apiClient } from '@/services/apiClient'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 import { TOP_UP_PRESETS, TRANSACTION_FILTERS } from '@/config'
+import { useRemoteConfig } from '@/hooks/useRemoteConfig'
 
 const API_BASE =
   typeof window !== 'undefined'
@@ -118,6 +119,9 @@ const CIRCUIT_REGISTERS: RegisterStatus[] = [
 ]
 
 export default function WalletPage() {
+  const { get: getRemoteConfig } = useRemoteConfig()
+  const topUpPresets = getRemoteConfig<number[]>('wallet.presets', [...TOP_UP_PRESETS])
+
   const [wallet, setWallet] = useState<WalletSummary | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [isTopUpLoading, setIsTopUpLoading] = useState(false)
@@ -848,7 +852,7 @@ export default function WalletPage() {
                 Select Top-Up Amount
               </label>
               <div className="grid grid-cols-4 gap-3">
-                {TOP_UP_PRESETS.slice(0, 4).map((amt) => {
+                {topUpPresets.slice(0, 4).map((amt) => {
                   const isSelected = !customAmount && topUpAmount === amt
                   return (
                     <button

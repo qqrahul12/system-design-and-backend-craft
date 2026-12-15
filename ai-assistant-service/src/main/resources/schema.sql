@@ -213,3 +213,28 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     summary_text TEXT,
     messages_json TEXT
 );
+
+-- Remote Config Pattern: Authoritative Circuit Configuration SSOT
+CREATE TABLE IF NOT EXISTS system_configs (
+    config_key VARCHAR(100) PRIMARY KEY,
+    config_value TEXT NOT NULL,
+    category VARCHAR(50) NOT NULL,
+    data_type VARCHAR(20) NOT NULL,
+    description TEXT,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO system_configs (config_key, config_value, category, data_type, description)
+VALUES
+('features.in_seat_delivery', 'true', 'FEATURE', 'BOOLEAN', 'Enable in-seat F&B delivery to booked auditoriums'),
+('features.ai_agent_swarm', 'true', 'FEATURE', 'BOOLEAN', 'Enable autonomous multi-agent swarm orchestration'),
+('features.split_bills', 'true', 'FEATURE', 'BOOLEAN', 'Enable group bill splitting and CineCash auto-settlement'),
+('features.dynamic_pricing', 'true', 'FEATURE', 'BOOLEAN', 'Enable dynamic peak-demand surge pricing engine'),
+('pricing.surge_multiplier', '1.15', 'PRICING', 'NUMBER', 'Circuit-wide dynamic yield surge multiplier for peak demand showtimes'),
+('pricing.imax_uplift', '5.00', 'PRICING', 'NUMBER', 'Base price uplift for IMAX 70mm Large Format presentations'),
+('wallet.presets', '[25, 50, 100, 200, 500]', 'FINTECH', 'JSON', 'Quick-topup denomination presets for CineCash digital wallet'),
+('concessions.tenders', '[10, 20, 50, 100]', 'FNB', 'JSON', 'Quick cash/card tender shortcut presets for concession registers'),
+('circuit.cancellation_window_hours', '2', 'CIRCUIT', 'NUMBER', 'Grace period in hours before showtime for automated 100% ticket refunds'),
+('circuit.operating_hours', '10:00 AM - 11:30 PM', 'CIRCUIT', 'STRING', 'Circuit operational showtime service window')
+ON CONFLICT (config_key) DO NOTHING;
+

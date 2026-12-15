@@ -12,3 +12,5 @@ export * from './ragService';
 export * from './llmopsService';
 export * from './sessionService';
 export * from './rbacRegistry';
+export * from './remoteConfigService';
+export * from './remoteConfigBridge';

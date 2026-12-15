@@ -29,7 +29,7 @@ import {
   UserCheck,
   Crown,
 } from 'lucide-react'
-import { adminService, movieService, authService, Permissions, rbacPolicyEngine } from '@/services'
+import { adminService, movieService, authService, remoteConfigService, hydrateRemoteConfig, SystemConfigDetail, Permissions, rbacPolicyEngine } from '@/services'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 
@@ -224,9 +224,14 @@ function parseBriefingPayload(data: any): ExecutiveBriefing {
 }
 
 export default function AdminPage() {
-  const [activeTab, setActiveTab] = useState<'overview' | 'catalog' | 'trends' | 'predictions'>('overview')
+  const [activeTab, setActiveTab] = useState<'overview' | 'catalog' | 'trends' | 'predictions' | 'config'>('overview')
   const [movies, setMovies] = useState<Movie[]>([])
   const [analytics, setAnalytics] = useState<AnalyticsData | null>(null)
+  const [remoteConfigs, setRemoteConfigs] = useState<SystemConfigDetail[]>([])
+  const [isLoadingConfigs, setIsLoadingConfigs] = useState(false)
+  const [editingConfigKey, setEditingConfigKey] = useState<string | null>(null)
+  const [editingConfigVal, setEditingConfigVal] = useState<string>('')
+  const [isUpdatingConfig, setIsUpdatingConfig] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedGenre, setSelectedGenre] = useState('ALL')
@@ -296,11 +301,12 @@ export default function AdminPage() {
   const fetchData = async () => {
     setIsLoading(true)
     try {
-      const [moviesData, analyticsData, authData, auditoriumsData] = await Promise.all([
+      const [moviesData, analyticsData, authData, auditoriumsData, configsData] = await Promise.all([
         movieService.getMovies().catch(() => []),
         adminService.getAnalytics().catch(() => null),
         authService.getCurrentUser().catch(() => null),
         movieService.getAuditoriums().catch(() => []),
+        remoteConfigService.getDetailedConfigs().catch(() => []),
       ])
 
       if (moviesData) {
@@ -311,6 +317,9 @@ export default function AdminPage() {
       }
       if (authData) {
         setCurrentUser(authData as any)
+      }
+      if (configsData && configsData.length > 0) {
+        setRemoteConfigs(configsData)
       }
       if (auditoriumsData && auditoriumsData.length > 0) {
         setCircuitAuditoriums(auditoriumsData)
@@ -573,6 +582,38 @@ export default function AdminPage() {
     } finally {
       setIsRegeneratingRecs(false)
     }
+  }
+
+  const fetchDetailedConfigs = async () => {
+    setIsLoadingConfigs(true)
+    try {
+      const details = await remoteConfigService.getDetailedConfigs()
+      if (details) setRemoteConfigs(details)
+    } catch (err) {
+      console.warn('Failed to fetch detailed remote configs', err)
+    } finally {
+      setIsLoadingConfigs(false)
+    }
+  }
+
+  const handleUpdateConfig = async (key: string, value: string) => {
+    setIsUpdatingConfig(true)
+    try {
+      const updated = await remoteConfigService.updateConfig(key, value)
+      setRemoteConfigs((prev) => prev.map((c) => (c.configKey === key ? updated : c)))
+      setEditingConfigKey(null)
+      await hydrateRemoteConfig()
+      showNotice(`⚙️ Config "${key}" updated live in PostgreSQL SSOT & evicted from Redis!`, 'success', 'Remote Config Updated')
+    } catch (err: any) {
+      showNotice(`Failed to update config: ${err?.message || 'Unauthorized'}`, 'error', 'Update Failed')
+    } finally {
+      setIsUpdatingConfig(false)
+    }
+  }
+
+  const handleToggleBooleanConfig = async (key: string, currentValue: string) => {
+    const nextVal = currentValue === 'true' ? 'false' : 'true'
+    await handleUpdateConfig(key, nextVal)
   }
 
   const handleCopyBriefing = () => {
@@ -922,6 +963,21 @@ export default function AdminPage() {
         >
           <Zap className="h-4 w-4 text-amber-400" />
           Predictive AI Engine (4)
+        </button>
+
+        <button
+          onClick={() => {
+            setActiveTab('config')
+            fetchDetailedConfigs()
+          }}
+          className={`flex items-center gap-2 border-b-2 px-5 py-3 text-sm font-semibold transition-colors ${
+            activeTab === 'config'
+              ? 'border-emerald-500 text-emerald-400'
+              : 'border-transparent text-zinc-400 hover:text-white'
+          }`}
+        >
+          <Sliders className="h-4 w-4 text-emerald-400" />
+          Remote Config Bridge
         </button>
       </div>
 
@@ -1558,6 +1614,159 @@ export default function AdminPage() {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Tab 5: Remote Config Bridge */}
+      {activeTab === 'config' && (
+        <div className="space-y-6">
+          {/* Header Banner */}
+          <div className="rounded-2xl border border-emerald-500/30 bg-gradient-to-r from-emerald-950/30 via-zinc-900 to-zinc-900 p-6 shadow-xl">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400">
+                    <Sliders className="h-4 w-4" />
+                  </span>
+                  <h3 className="text-base font-bold text-white">The Remote Config Pattern Bridge</h3>
+                  <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-400 border border-emerald-500/20">
+                    Live Runtime Control
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-zinc-400 max-w-2xl">
+                  Connects PostgreSQL <code className="text-emerald-400 font-mono">system_configs</code> Single Source of Truth to the frontend via Redis L2 distributed caching and background SWR hydration. Mutate circuit parameters live with zero server restarts or client redeployments.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={fetchDetailedConfigs}
+                disabled={isLoadingConfigs}
+                className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800/80 px-4 py-2 text-xs font-semibold text-zinc-200 hover:bg-zinc-700 hover:text-white transition disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isLoadingConfigs ? 'animate-spin' : ''}`} />
+                Re-sync SSOT
+              </button>
+            </div>
+          </div>
+
+          {/* Grouped Config Cards */}
+          {isLoadingConfigs && remoteConfigs.length === 0 ? (
+            <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-12 text-center text-sm text-zinc-400">
+              <RefreshCw className="h-6 w-6 animate-spin mx-auto text-emerald-400 mb-2" />
+              Loading live configurations from PostgreSQL and Redis...
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {['FEATURE', 'PRICING', 'FINTECH', 'FNB', 'CIRCUIT'].map((cat) => {
+                const catConfigs = remoteConfigs.filter((c) => c.category === cat)
+                if (catConfigs.length === 0) return null
+                return (
+                  <div key={cat} className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 shadow-lg">
+                    <div className="flex items-center justify-between border-b border-zinc-800 pb-3 mb-4">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-mono font-bold uppercase tracking-wider text-emerald-400">
+                          {cat} CONFIGURATIONS
+                        </span>
+                        <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400">
+                          {catConfigs.length} parameters
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-mono text-zinc-500">
+                        SSOT: PostgreSQL • Cache: Redis
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {catConfigs.map((cfg) => {
+                        const isBoolean = cfg.dataType === 'BOOLEAN'
+                        const isTrue = cfg.configValue === 'true'
+                        const isEditing = editingConfigKey === cfg.configKey
+
+                        return (
+                          <div
+                            key={cfg.configKey}
+                            className="flex flex-col justify-between rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-4 transition hover:border-zinc-700"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono text-xs font-semibold text-white">
+                                  {cfg.configKey}
+                                </span>
+                                <span className="text-[10px] font-mono text-zinc-500 rounded bg-zinc-900 px-1.5 py-0.5 border border-zinc-800">
+                                  {cfg.dataType}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-xs text-zinc-400 leading-relaxed">
+                                {cfg.description}
+                              </p>
+                            </div>
+
+                            <div className="mt-4 pt-3 border-t border-zinc-800/60 flex items-center justify-between gap-3">
+                              {isBoolean ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleBooleanConfig(cfg.configKey, cfg.configValue)}
+                                  disabled={isUpdatingConfig}
+                                  className={`flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs font-bold transition active:scale-95 ${
+                                    isTrue
+                                      ? 'border border-emerald-500/40 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                                      : 'border border-zinc-700 bg-zinc-800/60 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  <span className={`h-2 w-2 rounded-full ${isTrue ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-600'}`} />
+                                  {isTrue ? 'ENABLED (LIVE)' : 'DISABLED'}
+                                </button>
+                              ) : isEditing ? (
+                                <div className="flex items-center gap-2 w-full">
+                                  <input
+                                    type="text"
+                                    value={editingConfigVal}
+                                    onChange={(e) => setEditingConfigVal(e.target.value)}
+                                    className="flex-1 rounded-lg border border-emerald-500/50 bg-zinc-900 px-2.5 py-1 text-xs text-white focus:outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateConfig(cfg.configKey, editingConfigVal)}
+                                    disabled={isUpdatingConfig}
+                                    className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-bold text-white hover:bg-emerald-500 transition"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingConfigKey(null)}
+                                    className="rounded-lg border border-zinc-700 px-2 py-1 text-xs text-zinc-400 hover:text-white"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="font-mono text-xs font-bold text-amber-300 truncate max-w-[200px]">
+                                    {cfg.configValue}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingConfigKey(cfg.configKey)
+                                      setEditingConfigVal(cfg.configValue)
+                                    }}
+                                    className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 transition"
+                                  >
+                                    Edit Live
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </div>
       )}
 
