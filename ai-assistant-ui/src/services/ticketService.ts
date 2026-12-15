@@ -75,6 +75,9 @@ export const ticketService = {
     seats: string[];
     totalPaid: number;
     paymentMethod?: string;
+    promoCode?: string;
+    promoAlreadyApplied?: boolean;
+    originalSubtotal?: number;
   }): Promise<Ticket> => apiClient.post<Ticket>('/api/v1/tickets/issue', payload),
 
   validateTicket: (ticketId: string, qrToken: string): Promise<{ valid: boolean; code?: string; message: string; ticket?: any }> =>

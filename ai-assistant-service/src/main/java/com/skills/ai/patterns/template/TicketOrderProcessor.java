@@ -4,9 +4,13 @@ import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
 import com.skills.ai.patterns.adapter.PaymentGatewayAdapter;
 import com.skills.ai.patterns.adapter.PaymentResult;
 import com.skills.ai.patterns.strategy.PricingEngine;
+import com.skills.ai.promo.PromoEvaluationRequest;
+import com.skills.ai.promo.PromoEvaluationResult;
+import com.skills.ai.promo.PromoService;
 import com.skills.ai.ticket.DigitalTicket;
 import com.skills.ai.ticket.TicketService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -23,6 +27,7 @@ public class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderPro
     private final TicketService ticketService;
     private final PaymentAdapterRegistry adapterRegistry;
     private final PricingEngine pricingEngine;
+    private final PromoService promoService;
 
     public record TicketBookingRequest(
             String movieTitle,
@@ -30,18 +35,32 @@ public class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderPro
             String format,
             String auditorium,
             List<String> seats,
-            double basePrice
-    ) {}
+            double basePrice,
+            String promoCode
+    ) {
+        public TicketBookingRequest(
+                String movieTitle,
+                String showTime,
+                String format,
+                String auditorium,
+                List<String> seats,
+                double basePrice
+        ) {
+            this(movieTitle, showTime, format, auditorium, seats, basePrice, null);
+        }
+    }
 
     public TicketOrderProcessor(
             PaymentAdapterRegistry adapterRegistry,
             TicketService ticketService,
-            PricingEngine pricingEngine
+            PricingEngine pricingEngine,
+            @Autowired(required = false) PromoService promoService
     ) {
         super(adapterRegistry.getAdapter("WALLET"));
         this.adapterRegistry = adapterRegistry;
         this.ticketService = ticketService;
         this.pricingEngine = pricingEngine;
+        this.promoService = promoService;
     }
 
     @Override
@@ -73,7 +92,20 @@ public class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderPro
 
     @Override
     protected double calculatePricing(TicketBookingRequest request) {
-        return pricingEngine.computeTicketPrice(request.basePrice(), request.format(), false);
+        double computed = pricingEngine.computeTicketPrice(request.basePrice(), request.format(), false);
+        if (promoService != null && request.promoCode() != null && !request.promoCode().isBlank()) {
+            PromoEvaluationResult eval = promoService.redeem(new PromoEvaluationRequest(
+                    request.format(),
+                    request.seats() != null ? request.seats().size() : 0,
+                    computed,
+                    request.promoCode(),
+                    "VIP_PATRON"
+            ));
+            if (eval.valid()) {
+                return eval.finalTotal();
+            }
+        }
+        return computed;
     }
 
     @Override

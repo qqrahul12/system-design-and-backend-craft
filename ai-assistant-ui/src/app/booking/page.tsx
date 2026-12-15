@@ -54,6 +54,8 @@ import {
 } from '@/services'
 import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
 import { useRemoteConfig } from '@/hooks/useRemoteConfig'
+import { usePromoEngine } from '@/hooks/usePromoEngine'
+import { PromoCodePanel } from '@/components/booking/PromoCodePanel'
 import {
   SEAT_TIERS,
   type SeatTier,
@@ -882,6 +884,18 @@ REASON: <1 sentence why it matches>`
     return { items, total: Math.round(total * 100) / 100 }
   }, [selectedSeats, selectedFormat, remoteSurgeMultiplier])
 
+  const promoEngine = usePromoEngine(
+    selectedFormat,
+    selectedSeats.length,
+    priceBreakdown.total,
+    currentUser?.role
+  )
+
+  const netPayableTotal =
+    promoEngine.evaluation && promoEngine.evaluation.valid && promoEngine.evaluation.discountAmount > 0
+      ? promoEngine.evaluation.finalTotal
+      : priceBreakdown.total
+
   const handleSelectMovie = async (movie: Movie, customShowtime?: string, customFormat?: string) => {
     setSelectedMovie(movie)
     setBookingConfirmation(null)
@@ -1036,7 +1050,7 @@ REASON: <1 sentence why it matches>`
 
     setIsProcessing(true)
 
-    const totalAmount = priceBreakdown.total
+    const totalAmount = netPayableTotal
     const showTime = selectedShowtime
     const fallbackAudName = (selectedCinema.screens && selectedCinema.screens[0]?.name) || 'Auditorium'
     const auditorium = `${selectedFormat} (${selectedCinema.shortName} • ${selectedMovie.auditorium || fallbackAudName})`
@@ -1055,6 +1069,11 @@ REASON: <1 sentence why it matches>`
         }
       }
 
+      const appliedPromoCode =
+        promoEngine.evaluation && promoEngine.evaluation.valid && promoEngine.evaluation.appliedPromos.length > 0
+          ? promoEngine.evaluation.appliedPromos[0]
+          : undefined
+
       const ticket = await ticketService.issueTicket({
         movieTitle: selectedMovie.title,
         showTime,
@@ -1062,6 +1081,9 @@ REASON: <1 sentence why it matches>`
         auditorium,
         seats: selectedSeats,
         totalPaid: totalAmount,
+        promoCode: appliedPromoCode,
+        promoAlreadyApplied: Boolean(appliedPromoCode),
+        originalSubtotal: priceBreakdown.total,
       })
 
       if (ticket) {
@@ -2358,7 +2380,7 @@ REASON: <1 sentence why it matches>`
                 </div>
 
                 {priceBreakdown.items.length > 0 && (
-                  <div className="text-right space-y-0.5">
+                  <div className="text-right space-y-1">
                     <div className="text-[11px] text-zinc-400">
                       {priceBreakdown.items
                         .map((it) => `${it.count}x ${it.tier === 'VIP_RECLINER' ? 'VIP' : it.tier === 'PRIME_RESERVED' ? 'Prime' : it.tier === 'ACCESSIBLE' ? 'Bay' : 'Std'} ($${it.unitPrice.toFixed(2)})`)
@@ -2366,8 +2388,13 @@ REASON: <1 sentence why it matches>`
                     </div>
                     <div className="flex items-baseline justify-end gap-2">
                       <span className="text-xs text-zinc-400">Total:</span>
+                      {netPayableTotal < priceBreakdown.total && (
+                        <span className="text-xs font-mono text-zinc-500 line-through">
+                          ${priceBreakdown.total.toFixed(2)}
+                        </span>
+                      )}
                       <span className="text-xl font-mono font-black text-emerald-400">
-                        ${priceBreakdown.total.toFixed(2)}
+                        ${netPayableTotal.toFixed(2)}
                       </span>
                     </div>
                   </div>
@@ -2391,11 +2418,26 @@ REASON: <1 sentence why it matches>`
                     ) : (
                       <CreditCard className="h-4 w-4" />
                     )}
-                    Pay with {paymentMethod === 'WALLET' ? 'Wallet' : 'Card'} (${priceBreakdown.total.toFixed(2)})
+                    Pay with {paymentMethod === 'WALLET' ? 'Wallet' : 'Card'} (${netPayableTotal.toFixed(2)})
                   </>
                 )}
               </button>
             </div>
+            {dynamicPricingEnabled && selectedSeats.length > 0 && (
+              <div className="mt-3">
+                <PromoCodePanel
+                  activePromos={promoEngine.activePromos}
+                  promoCodeInput={promoEngine.promoCodeInput}
+                  onPromoCodeChange={promoEngine.setPromoCodeInput}
+                  evaluation={promoEngine.evaluation}
+                  isEvaluating={promoEngine.isEvaluating}
+                  promoError={promoEngine.promoError}
+                  disabled={isProcessing}
+                  onApply={(code) => promoEngine.evaluateCode(code)}
+                  onClear={promoEngine.clearPromo}
+                />
+              </div>
+            )}
           </div>
         ) : (
           <div className="py-12 text-center text-zinc-500 space-y-2">

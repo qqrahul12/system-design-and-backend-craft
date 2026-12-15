@@ -4,10 +4,14 @@ import com.skills.ai.auth.AuthService;
 import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
 import com.skills.ai.patterns.adapter.PaymentGatewayAdapter;
 import com.skills.ai.patterns.adapter.PaymentResult;
+import com.skills.ai.promo.PromoEvaluationRequest;
+import com.skills.ai.promo.PromoEvaluationResult;
+import com.skills.ai.promo.PromoService;
 import com.skills.ai.ticket.DigitalTicket;
 import com.skills.ai.ticket.TicketService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
@@ -32,6 +36,9 @@ public class TicketController {
     private final TicketService ticketService;
     private final AuthService authService;
     private final PaymentAdapterRegistry paymentAdapterRegistry;
+
+    @Autowired(required = false)
+    private PromoService promoService;
 
     @GetMapping
     public List<DigitalTicket> listTickets() {
@@ -105,6 +112,20 @@ public class TicketController {
             throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "seats are required");
         }
         double amount = req.containsKey("totalPaid") ? ((Number) req.get("totalPaid")).doubleValue() : 0.0;
+        String promoCode = req.get("promoCode") != null ? String.valueOf(req.get("promoCode")) : "";
+        boolean clientAdjustedTotal = Boolean.TRUE.equals(req.get("promoAlreadyApplied"));
+        double evalSubtotal = req.containsKey("originalSubtotal") && req.get("originalSubtotal") != null
+                ? ((Number) req.get("originalSubtotal")).doubleValue()
+                : amount;
+        if (promoService != null && !promoCode.isBlank() && evalSubtotal > 0) {
+            String role = authService.getCurrentUser().role().name();
+            PromoEvaluationResult promoRes = promoService.redeem(
+                    new PromoEvaluationRequest(format, seats.size(), evalSubtotal, promoCode, role)
+            );
+            if (!clientAdjustedTotal && promoRes.valid()) {
+                amount = promoRes.finalTotal();
+            }
+        }
         java.time.Instant issuedAt = null;
         if (req.containsKey("issuedAt") && req.get("issuedAt") != null) {
             try {

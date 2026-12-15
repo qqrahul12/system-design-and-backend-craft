@@ -1164,6 +1164,76 @@ async function runTestSuite() {
     }, restorePayload);
   });
 
+  // 13. AST Promotion & Stacking Resolver Engine
+  console.log('\n--- 13. AST Promotion & Stacking Resolver Engine ---');
+  await test('Active Promos Discovery (GET /api/v1/promos/active)', async () => {
+    const res = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/promos/active',
+      method: 'GET',
+      headers: { 'X-Role': 'ANONYMOUS' },
+    });
+    if (res.statusCode !== 200) throw new Error(`Expected 200, got ${res.statusCode}`);
+    const list = JSON.parse(res.body);
+    const codes = list.map((p) => p.promoCode);
+    if (!codes.includes('SQUAD3') || !codes.includes('IMAXVIP') || !codes.includes('FIRSTPASS')) {
+      throw new Error(`Missing seeded AST promos: ${JSON.stringify(codes)}`);
+    }
+  });
+
+  await test('AST Rule Evaluation: SQUAD3 rejects 1 seat & approves 3 seats with 15% savings (POST /api/v1/promos/evaluate)', async () => {
+    const rejectPayload = JSON.stringify({ movieFormat: 'IMAX 70mm', seatCount: 1, subtotal: 20.0, promoCode: 'SQUAD3' });
+    const rejRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/promos/evaluate',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(rejectPayload) },
+    }, rejectPayload);
+    if (rejRes.statusCode !== 200) throw new Error(`Expected 200, got ${rejRes.statusCode}`);
+    const rejData = JSON.parse(rejRes.body);
+    if (rejData.valid !== false || rejData.discountAmount !== 0) {
+      throw new Error(`Expected SQUAD3 rejection for 1 seat: ${JSON.stringify(rejData)}`);
+    }
+
+    const okPayload = JSON.stringify({ movieFormat: 'IMAX 70mm', seatCount: 3, subtotal: 60.0, promoCode: 'SQUAD3' });
+    const okRes = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/promos/evaluate',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(okPayload) },
+    }, okPayload);
+    if (okRes.statusCode !== 200) throw new Error(`Expected 200, got ${okRes.statusCode}`);
+    const okData = JSON.parse(okRes.body);
+    if (!okData.valid || okData.discountAmount !== 9 || okData.finalTotal !== 51 || !okData.appliedPromos.includes('SQUAD3')) {
+      throw new Error(`Unexpected SQUAD3 evaluation: ${JSON.stringify(okData)}`);
+    }
+  });
+
+  await test('Promo Creation RBAC Gate (403 for STANDARD_GUEST on POST /api/v1/promos)', async () => {
+    const payload = JSON.stringify({
+      promoCode: 'TESTONLY',
+      title: 'Unauthorized Promo',
+      ruleAstJson: '{"operator":"MIN_SUBTOTAL","value":10}',
+      actionType: 'FLAT_OFF',
+      actionValue: 2.0,
+      stackable: true,
+      active: true,
+    });
+    const res = await request({
+      hostname: '127.0.0.1',
+      port: 8080,
+      path: '/api/v1/promos',
+      method: 'POST',
+      headers: { 'X-Role': 'STANDARD_GUEST', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    }, payload);
+    if (res.statusCode !== 403 && res.statusCode !== 401) {
+      throw new Error(`Expected 401/403 for STANDARD_GUEST promo creation, got ${res.statusCode}`);
+    }
+  });
+
   console.log('\n====================================================');
   console.log(`🎯 Test Results: ${passed}/${total} Passed (${Math.round((passed / total) * 100)}%)`);
   console.log('====================================================');

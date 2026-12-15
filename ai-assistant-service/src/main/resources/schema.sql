@@ -238,3 +238,58 @@ VALUES
 ('circuit.operating_hours', '10:00 AM - 11:30 PM', 'CIRCUIT', 'STRING', 'Circuit operational showtime service window')
 ON CONFLICT (config_key) DO NOTHING;
 
+-- 11. AST Promotions & Stacking Rules Table
+CREATE TABLE IF NOT EXISTS promotions (
+    promo_code VARCHAR(40) PRIMARY KEY,
+    title VARCHAR(150) NOT NULL,
+    description TEXT,
+    rule_ast_json TEXT NOT NULL,
+    action_type VARCHAR(30) NOT NULL,
+    action_value DOUBLE PRECISION NOT NULL,
+    stackable BOOLEAN NOT NULL DEFAULT FALSE,
+    exclusive_group VARCHAR(50),
+    max_global_uses INTEGER,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO promotions (promo_code, title, description, rule_ast_json, action_type, action_value, stackable, exclusive_group, max_global_uses, active) VALUES
+(
+    'SQUAD3',
+    'Squad Night 15% Off',
+    '15% off when booking 3 or more seats with subtotal >= $30',
+    '{"operator":"AND","children":[{"operator":"SEAT_COUNT_GTE","value":3},{"operator":"MIN_SUBTOTAL","value":30}]}',
+    'PERCENT_OFF',
+    15.0,
+    FALSE,
+    'SQUAD_BUNDLE',
+    500,
+    TRUE
+),
+(
+    'IMAXVIP',
+    'VIP IMAX $5 Uplift Credit',
+    '$5.00 off IMAX or Dolby Cinema bookings for VIP Patrons & Executive Admins',
+    '{"operator":"AND","children":[{"operator":"FORMAT_IN","value":["IMAX","DOLBY"]},{"operator":"ROLE_IN","value":["VIP_PATRON","EXECUTIVE_ADMIN"]}]}',
+    'FLAT_OFF',
+    5.0,
+    TRUE,
+    NULL,
+    500,
+    TRUE
+),
+(
+    'FIRSTPASS',
+    'Welcome 10% Pass Savings',
+    '10% off eligible ticket bookings with subtotal >= $12',
+    '{"operator":"MIN_SUBTOTAL","value":12}',
+    'PERCENT_OFF',
+    10.0,
+    TRUE,
+    NULL,
+    1000,
+    TRUE
+)
+ON CONFLICT (promo_code) DO NOTHING;
+
