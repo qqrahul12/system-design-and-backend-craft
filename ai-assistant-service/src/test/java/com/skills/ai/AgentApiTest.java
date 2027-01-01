@@ -42,6 +42,14 @@ class AgentApiTest extends IntegrationTest {
     }
 
     @Test
+    void withoutANamedFormatTheCheapestOneIsChosen() {
+        Client c = vip();
+        JsonNode r = c.post("/api/v1/agents/orchestrate", Map.of("objective", "Book 1 seat for " + movie + " tomorrow by card")).body();
+        assertThat(r.get("totalPaid").decimalValue()).as(r.toString()).isEqualByComparingTo("24.50"); // no surcharge
+        assertThat(r.get("auditorium").asText()).startsWith("Auditorium ");
+    }
+
+    @Test
     void nothingIsBoughtWithoutFundsOrWithoutBeingAsked() {
         Client c = vip();
         JsonNode poor = c.post("/api/v1/agents/orchestrate",

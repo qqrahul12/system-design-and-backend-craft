@@ -58,7 +58,7 @@ class TicketOrderProcessor extends OrderProcessingTemplate<TicketOrderProcessor.
 
     @Override
     protected BigDecimal price(UserProfile buyer, Order order) {
-        BigDecimal subtotal = seatPlan.price(order.seats(), order.screening().format()).stream()
+        BigDecimal subtotal = seatPlan.price(order.screening(), order.seats()).stream()
                 .map(SeatPlan.Line::subtotal).reduce(BigDecimal.ZERO, BigDecimal::add);
         if (order.promoCode() == null || order.promoCode().isBlank()) return subtotal;
         PromoEvaluationResult promo = promos.redeem(new PromoEvaluationRequest(order.screening().format(),

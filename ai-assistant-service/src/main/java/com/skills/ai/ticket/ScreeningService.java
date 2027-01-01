@@ -23,8 +23,6 @@ public class ScreeningService {
 
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("h:mm a", Locale.US);
     private static final int MAX_DAYS_AHEAD = 90;
-    /** Formats the booking page offers at every cinema, besides those in the auditoriums table. */
-    private static final List<String> COMMON_FORMATS = List.of("IMAX 70mm", "Dolby Cinema", "Standard 4K Laser");
 
     private final JdbcTemplate jdbc;
     private final ZoneId zone;
@@ -50,15 +48,13 @@ public class ScreeningService {
         if (jdbc.queryForObject("SELECT COUNT(*) FROM cinemas WHERE id = ?", Integer.class, cinemaId) == 0) {
             throw ApiException.notFound("Unknown cinema.");
         }
-        List<Map<String, Object>> rooms = jdbc.queryForList(
-                "SELECT name, format, cinema_id FROM auditoriums WHERE LOWER(format) = LOWER(?) ORDER BY id", format.trim());
-        String canonicalFormat = rooms.isEmpty()
-                ? COMMON_FORMATS.stream().filter(f -> f.equalsIgnoreCase(format.trim())).findFirst()
-                        .orElseThrow(() -> ApiException.badRequest("Unknown format."))
-                : (String) rooms.get(0).get("format");
-        String auditorium = rooms.stream().filter(r -> cinemaId.equals(r.get("cinema_id")))
-                .map(r -> (String) r.get("name")).findFirst().orElse(canonicalFormat + " screen");
-        return new Screening((String) movies.get(0).get("title"), date, canonicalTime, canonicalFormat, cinemaId, auditorium);
+        // A showing is sold per cinema and format, so the first auditorium with that format plays it.
+        List<Map<String, Object>> rooms = jdbc.queryForList("SELECT id, name, format FROM auditoriums "
+                + "WHERE cinema_id = ? AND LOWER(format) = LOWER(?) ORDER BY id LIMIT 1", cinemaId, format.trim());
+        if (rooms.isEmpty()) throw ApiException.badRequest("This cinema has no auditorium for " + format.trim() + ".");
+        Map<String, Object> room = rooms.get(0);
+        return new Screening((String) movies.get(0).get("title"), date, canonicalTime, (String) room.get("format"), cinemaId,
+                (String) room.get("id"), (String) room.get("name"));
     }
 
     public void requireOnSale(Screening screening) {

@@ -30,6 +30,7 @@ public class TicketController {
 
     public record SeatRequest(String movieTitle, LocalDate showDate, String showTime, String format, String cinemaId,
                               List<String> seats, String promoCode, String replaceLockToken, PaymentMethod paymentMethod) {}
+    public record SeatPlanResponse(List<SeatPlan.Seat> seats, List<SeatPlan.Tier> tiers) {}
     public record UnlockRequest(String lockToken) {}
     public record ValidateRequest(String ticketId, String qrToken) {}
 
@@ -61,10 +62,10 @@ public class TicketController {
         return tickets.seatMap(screenings.resolve(movie, date, showtime, format, cinemaId));
     }
 
-    /** The tiers at their base price, before any format surcharge. */
-    @GetMapping("/seat-tiers")
-    public List<SeatPlan.Tier> seatTiers() {
-        return seatPlan.tiers();
+    /** The seats of an auditorium, and the tiers at their base price, before any format surcharge. */
+    @GetMapping("/seat-plan")
+    public SeatPlanResponse seatPlan(@RequestParam String auditoriumId) {
+        return new SeatPlanResponse(seatPlan.seats(auditoriumId), seatPlan.tiers());
     }
 
     @GetMapping(value = "/seats/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

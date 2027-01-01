@@ -48,8 +48,8 @@ Every pull request, commit, and code modification must strictly follow SOLID eng
 - **Frontend Presentation**: React UI pages in `ai-assistant-ui/src/app` must never invoke raw `fetch(...)` directly. All network operations must delegate to strongly-typed domain services in `src/services/` (`movieService`, `ticketService`, `walletService`, `concessionsService`, `authService`).
 
 ### O — Open/Closed Principle (OCP)
-- **Extensible Strategy Engines**: Adding a new theatrical format (e.g. `FOUR_DX`, `SCREEN_X`) or payment gateway (e.g. `PAYPAL`, `CRYPTO`) must be accomplished by implementing the respective strategy interface (`PricingStrategy` or `PaymentGatewayAdapter`), without modifying core engine logic (`PricingEngine`, `PaymentAdapterRegistry`).
-- **Support Predicates**: Use `supports(format)` and `@Order` priority chains rather than modifying existing switch statements.
+- **New behavior is a new class**: add a payment gateway by implementing `PaymentGatewayAdapter`, without changing `PaymentAdapterRegistry`.
+- **New data is a new row**: a theatrical format, its surcharge, an auditorium, or a seat is data. Add it to `screening_formats`, `auditoriums`, or `seats`. Classes that differ only in a number are not strategies.
 
 ### L — Liskov Substitution Principle (LSP)
 - **Zero `instanceof` Downcasting**: Downcasting an interface to a concrete implementation via `instanceof` is **strictly prohibited** in strategy engines, payment registries, or controllers.
@@ -80,7 +80,6 @@ An interface needs a second implementation, a test double, or an outside system 
 
 | Pattern | Target Feature / Component | Implementation Contract |
 | :--- | :--- | :--- |
-| **Strategy Pattern** | Theatrical Pricing Engine | `PricingStrategy`, `StandardCatalogPricingStrategy`, `ImaxLargeFormatStrategy`, `DolbyCinemaStrategy`, `PricingEngine`. Enforces `supports(format)` and `@Order` priority. |
 | **Adapter Pattern** | Polymorphic Payment Gateways | `PaymentGatewayAdapter`, `ResilientCardPaymentAdapter`, `FintechWalletPaymentAdapter`, `CashPaymentAdapter`, `PaymentAdapterRegistry`. An unknown method is an error, never a fallback to another adapter. Unifies diverse third-party APIs into a single execution contract. |
 | **Circuit Breaker Pattern** | Remote AI & Fintech Endpoints | Resilience4j circuit breakers wrapping remote LLMs (Google Gemini, Groq) and payment gateways, preventing cascading thread pool exhaustion. |
 | **Template Method Pattern** | Transactional Checkout | `OrderProcessingTemplate`, `ConcessionOrderProcessor`, `TicketOrderProcessor`. Reserve → price → charge → record in one transaction; an external charge is refunded when it rolls back. |
@@ -135,7 +134,7 @@ To minimize future code changes, clearly separate **Business Rules (Backend/DB S
 
 ### Golden Rule:
 - **Never put money, permissions, pricing calculations, or seat numbers in frontend hardcoded arrays.**
-- **Example: seats.** The `seats` and `seat_tiers` tables decide which seats exist, their tier, price and view rank. Java reads them through `SeatPlan`, and the UI draws what `/api/v1/tickets/seats` returns. The UI owns only the tier colours.
+- **Example: seats and prices.** `seats` (per auditorium), `seat_tiers` and `screening_formats` decide which seats exist and what they cost. Java reads them through `SeatPlan` and `FormatPricing`, and the UI draws what `/api/v1/tickets/seats` returns. The UI owns only the tier colours. A showing needs an auditorium: a cinema sells only the formats of its own rooms.
 - **Never put Tailwind CSS strings, icon SVGs, or client layout flags in PostgreSQL tables.**
 
 ### 4.2 The Best-Practice Bridge: The Remote Config Pattern

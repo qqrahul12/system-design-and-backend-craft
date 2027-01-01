@@ -12,6 +12,7 @@ interface Call {
 let calls: Call[]
 let signedIn: boolean
 let issueStatus: number[]
+let venues: unknown[]
 
 const movie = {
   id: 1, title: 'Dune', genre: 'Sci-Fi', rating: 9, year: 2026, duration: '2h', price: 20, aiPick: false,
@@ -27,8 +28,8 @@ const seatMap = {
   occupiedSeats: ['C2'], lockedSeats: [], totalSeats: 5, bestSeats: ['C4', 'G12'],
   seats: [seat('B1', 'STANDARD'), seat('C2', 'SOFA', 1), seat('C3', 'SOFA', 2), seat('C4', 'SOFA', 3), seat('G12', 'SOFA')],
   tierCatalog: {
-    SOFA: { name: 'Love Sofa', shortName: 'Sofa', price: 31, description: '', seats: [] },
-    STANDARD: { name: 'Standard Stadium', shortName: 'Std', price: 12.5, description: '', seats: [] },
+    SOFA: { name: 'Love Sofa', shortName: 'Sofa', price: 31, description: '' },
+    STANDARD: { name: 'Standard Stadium', shortName: 'Std', price: 12.5, description: '' },
   },
 }
 
@@ -37,7 +38,7 @@ function respond(path: string, body: Record<string, unknown>): [number, unknown]
     return [200, signedIn ? { email: 'a@b.co', role: 'PATRON', isAuthenticated: true, permissions: [] } : { email: '', role: 'GUEST', isAuthenticated: false }]
   }
   if (path.endsWith('/movies')) return [200, [movie]]
-  if (path.endsWith('/movies/cinemas')) return [200, [venue]]
+  if (path.endsWith('/movies/cinemas')) return [200, venues]
   if (path.endsWith('/tickets/seats')) return [200, seatMap]
   if (path.endsWith('/tickets/quote')) return [200, { items: [], subtotal: 50, discount: 0, total: 50, appliedPromos: [], rejectedReasons: [] }]
   if (path.endsWith('/tickets/lock')) {
@@ -60,6 +61,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date(2027, 0, 5, 17, 0))
   signedIn = true
   issueStatus = []
+  venues = [venue]
   vi.stubGlobal('EventSource', class { addEventListener() {} close() {} })
   Element.prototype.scrollIntoView = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
@@ -102,6 +104,16 @@ describe('BookingPage seat map', () => {
     expect(screen.getByText('Love Sofa (from $31.00)')).toBeTruthy()
     expect(screen.getByText('G12 (Sofa)')).toBeTruthy()
     expect(screen.queryByText(/VIP Recliner \(/)).toBeNull()
+  })
+
+  it('offers no showing while the cinemas are unknown', async () => {
+    venues = []
+    render(<BookingPage />)
+    await screen.findAllByText('Dune')
+    fireEvent.click(await screen.findByRole('button', { name: 'Book Seats' }))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(callsTo('/tickets/seats')).toHaveLength(0)
+    expect(screen.queryByText('Standard 4K Laser')).toBeNull()
   })
 
   it('selects the best free seats of the server', async () => {

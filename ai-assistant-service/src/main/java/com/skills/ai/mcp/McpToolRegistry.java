@@ -158,8 +158,9 @@ public class McpToolRegistry {
 
     private void registerBookingTools() {
         register("check_seats", "Lists the free seats of a showing.", null, SHOWING, SHOWING_REQUIRED, (caller, args) -> {
-            List<String> free = freeSeats(screening(args));
-            return free.size() + " of " + seatPlan.seats().size() + " seats are free: " + String.join(", ", free);
+            Screening screening = screening(args);
+            List<String> free = freeSeats(screening);
+            return free.size() + " of " + seatPlan.seats(screening.auditoriumId()).size() + " seats are free: " + String.join(", ", free);
         });
 
         register("apply_promocode", "Prices seats with a promo code, without buying.", null, withSeats("code", text("Promo code")),
@@ -230,7 +231,7 @@ public class McpToolRegistry {
         Map<String, Object> map = tickets.seatMap(screening);
         List<?> sold = (List<?>) map.get("occupiedSeats");
         List<?> held = (List<?>) map.get("lockedSeats");
-        return seatPlan.seats().stream().map(SeatPlan.Seat::id)
+        return seatPlan.seats(screening.auditoriumId()).stream().map(SeatPlan.Seat::id)
                 .filter(s -> !sold.contains(s) && !held.contains(s)).toList();
     }
 

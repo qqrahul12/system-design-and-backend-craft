@@ -430,14 +430,14 @@ public class MovieCatalogServiceImpl implements MovieCatalogService {
         if (jdbcTemplate != null) {
             try {
                 return jdbcTemplate.query(
-                        "SELECT id, cinema_id, name, format, capacity, surge_multiplier, perk, sound_system FROM auditoriums ORDER BY id",
+                        "SELECT id, cinema_id, name, format, perk, sound_system, "
+                                + "(SELECT COUNT(*) FROM seats WHERE auditorium_id = a.id) AS capacity FROM auditoriums a ORDER BY id",
                         (rs, rowNum) -> new Auditorium(
                                 rs.getString("id"),
                                 rs.getString("cinema_id"),
                                 rs.getString("name"),
                                 rs.getString("format"),
                                 rs.getInt("capacity"),
-                                rs.getDouble("surge_multiplier"),
                                 rs.getString("perk"),
                                 rs.getString("sound_system")
                         )

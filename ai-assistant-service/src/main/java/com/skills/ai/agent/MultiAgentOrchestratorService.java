@@ -7,6 +7,7 @@ import com.skills.ai.concessions.ConcessionsService;
 import com.skills.ai.llmops.PromptGuardService;
 import com.skills.ai.mcp.McpToolDefinition.CallResult;
 import com.skills.ai.mcp.McpToolRegistry;
+import com.skills.ai.movie.Auditorium;
 import com.skills.ai.movie.Movie;
 import com.skills.ai.movie.MovieCatalogService;
 import com.skills.ai.session.SessionStoreService;
@@ -16,6 +17,7 @@ import com.skills.ai.telemetry.TraceRecord;
 import com.skills.ai.telemetry.TraceSpan;
 import com.skills.ai.ticket.DigitalTicket;
 import com.skills.ai.ticket.Screening;
+import com.skills.ai.ticket.FormatPricing;
 import com.skills.ai.ticket.ScreeningService;
 import com.skills.ai.ticket.SeatPlan;
 import com.skills.ai.ticket.TicketService;
@@ -29,6 +31,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,13 +60,14 @@ public class MultiAgentOrchestratorService {
     private final ConcessionsService concessions;
     private final TicketService tickets;
     private final SeatPlan seatPlan;
+    private final FormatPricing formatPricing;
     private final ScreeningService screenings;
     private final MovieCatalogService movies;
 
     public MultiAgentOrchestratorService(McpToolRegistry tools, @Qualifier("geminiChatClient") ChatClient gemini,
                                          @Qualifier("groqChatClient") ChatClient groq, PromptGuardService guard,
                                          TraceCollectorService traces, SessionStoreService sessions, ConcessionsService concessions,
-                                         TicketService tickets, SeatPlan seatPlan, ScreeningService screenings, MovieCatalogService movies) {
+                                         TicketService tickets, SeatPlan seatPlan, FormatPricing formatPricing, ScreeningService screenings, MovieCatalogService movies) {
         this.tools = tools;
         this.gemini = gemini;
         this.groq = groq;
@@ -73,6 +77,7 @@ public class MultiAgentOrchestratorService {
         this.concessions = concessions;
         this.tickets = tickets;
         this.seatPlan = seatPlan;
+        this.formatPricing = formatPricing;
         this.screenings = screenings;
         this.movies = movies;
     }
@@ -204,7 +209,7 @@ public class MultiAgentOrchestratorService {
             this.mayBuy = mayBuy;
             this.onStep = onStep;
             this.stopped = stopped;
-            this.intent = BookingIntent.parse(objective, movies.getAllMovies(null, null, null), screenings.today(), seatPlan.ids());
+            this.intent = BookingIntent.parse(objective, movies.getAllMovies(null, null, null), screenings.today(), seatPlan.allIds());
         }
 
         OrchestrationResponse execute(ChatClient client, String modelName) {
@@ -242,7 +247,10 @@ public class MultiAgentOrchestratorService {
         }
 
         private Screening chooseShowing(Movie film) {
-            String cinema = movies.getCinemas().stream().findFirst().orElseThrow(() -> ApiException.notFound("No cinema is open.")).id();
+            Auditorium room = movies.getAuditoriums().stream()
+                    .filter(a -> intent.format() == null || a.format().toUpperCase().contains(intent.format()))
+                    .min(Comparator.comparing(a -> formatPricing.multiplier(a.format()))) // the cheapest that fits the request
+                    .orElseThrow(() -> ApiException.notFound("No auditorium shows " + (intent.format() == null ? "films" : intent.format()) + "."));
             List<String> times = intent.time() != null ? List.of(intent.time())
                     : Arrays.stream(String.valueOf(film.getShowtimes()).split(",")).map(String::trim).toList();
             LocalDate first = intent.date() != null ? intent.date() : screenings.today();
@@ -251,7 +259,7 @@ public class MultiAgentOrchestratorService {
             for (LocalDate day = first; !day.isAfter(last); day = day.plusDays(1)) {
                 for (String time : times) {
                     try {
-                        Screening s = screenings.resolve(film.getTitle(), day, time, intent.format(), cinema);
+                        Screening s = screenings.resolve(film.getTitle(), day, time, room.format(), room.cinemaId());
                         screenings.requireOnSale(s);
                         return s;
                     } catch (ApiException e) {
@@ -271,7 +279,7 @@ public class MultiAgentOrchestratorService {
             }
             int count = intent.seatCount();
             if (count < 1 || count > 6) throw ApiException.badRequest("I can book 1 to 6 seats together.");
-            List<String> best = seatPlan.bestTogether(free, count);
+            List<String> best = seatPlan.bestTogether(screening.auditoriumId(), free, count);
             if (!best.isEmpty()) return best;
             throw ApiException.conflict("There are not " + count + " free seats next to each other.");
         }

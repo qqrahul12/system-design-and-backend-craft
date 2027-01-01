@@ -30,7 +30,7 @@ public class SecurityConfig {
 
     private static final String[] PUBLIC_READS = {
             "/api/v1/movies/**", "/api/v1/concessions/menu", "/api/v1/promos/active", "/api/v1/config",
-            "/api/v1/tickets/seats", "/api/v1/tickets/seat-tiers", "/api/v1/tickets/seats/stream", "/api/v1/agents/roster",
+            "/api/v1/tickets/seats", "/api/v1/tickets/seat-plan", "/api/v1/tickets/seats/stream", "/api/v1/agents/roster",
             "/api/v1/sessions", "/api/v1/chat/stream",
             "/api/v1/auth/me", "/api/v1/auth/config", "/api/v1/auth/personas",
             "/actuator/health", "/actuator/health/**"};

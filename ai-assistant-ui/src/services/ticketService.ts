@@ -39,7 +39,6 @@ export interface SeatTierInfo {
   shortName: string;
   price: number;
   description: string;
-  seats: string[];
 }
 
 export interface AuditoriumSeatsData {
@@ -61,7 +60,6 @@ export interface SeatTier {
   description: string;
   /** Before any format surcharge */
   basePrice: number;
-  seats: string[];
 }
 
 export interface SeatEvent extends Partial<Screening> {
@@ -121,7 +119,8 @@ export const ticketService = {
     return apiClient.get<AuditoriumSeatsData>(`/api/v1/tickets/seats?${params.toString()}`, { signal });
   },
 
-  getSeatTiers: (): Promise<SeatTier[]> => apiClient.get<SeatTier[]>('/api/v1/tickets/seat-tiers'),
+  getSeatPlan: (auditoriumId: string): Promise<{ seats: Seat[]; tiers: SeatTier[] }> =>
+    apiClient.get(`/api/v1/tickets/seat-plan?${new URLSearchParams({ auditoriumId })}`),
 
   /** Holds the full selection; pass the previous token to replace that hold atomically. */
   lockSeats: (payload: Screening & { seats: string[]; replaceLockToken?: string }): Promise<SeatLock> =>

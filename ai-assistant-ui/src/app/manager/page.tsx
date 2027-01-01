@@ -39,6 +39,7 @@ import {
   Permissions,
   rbacPolicyEngine,
   ticketService,
+  type Seat,
   type SeatTier,
   type Auditorium,
   type ConcessionItem,
@@ -123,7 +124,7 @@ function ManagerPortalContent() {
   const [isReleasingLocks, setIsReleasingLocks] = useState(false)
 
   // Screen Reallocation State
-  const [seatTiers, setSeatTiers] = useState<SeatTier[]>([])
+  const [seatPlan, setSeatPlan] = useState<{ seats: Seat[]; tiers: SeatTier[] } | null>(null)
   const [reallocatingMovie, setReallocatingMovie] = useState<Movie | null>(null)
   const [targetAuditorium, setTargetAuditorium] = useState<string>('')
   const [isReallocating, setIsReallocating] = useState<boolean>(false)
@@ -179,20 +180,32 @@ function ManagerPortalContent() {
     ])
   )
 
+  const auditoriumId = circuitAuditoriums.find((a) => a.name === effectiveAuditorium)?.id
+  useEffect(() => {
+    setSeatPlan(null)
+    if (!auditoriumId) return
+    let isCurrent = true
+    ticketService.getSeatPlan(auditoriumId).then(
+      (plan) => isCurrent && setSeatPlan(plan),
+      (err: unknown) => isCurrent && setLoadError(getErrorMessage(err, 'The seats could not be loaded'))
+    )
+    return () => {
+      isCurrent = false
+    }
+  }, [auditoriumId])
+
   const loadData = useCallback(async () => {
     setIsLoading(true)
-    const [menu, movieList, audList, tierList] = await Promise.allSettled([
+    const [menu, movieList, audList] = await Promise.allSettled([
       concessionsService.getMenu(),
       movieService.getMovies(),
       movieService.getAuditoriums(),
-      ticketService.getSeatTiers(),
     ])
     // A failed part keeps its last known data
     if (menu.status === 'fulfilled') setMenuItems(menu.value)
     if (movieList.status === 'fulfilled') setMovies(movieList.value)
     if (audList.status === 'fulfilled') setCircuitAuditoriums(audList.value)
-    if (tierList.status === 'fulfilled') setSeatTiers(tierList.value)
-    const failed = [menu, movieList, audList, tierList].find((r) => r.status === 'rejected')
+    const failed = [menu, movieList, audList].find((r) => r.status === 'rejected')
     setLoadError(failed ? getErrorMessage((failed as PromiseRejectedResult).reason, 'Some data could not be loaded') : null)
     setIsLoading(false)
   }, [])
@@ -699,7 +712,7 @@ function ManagerPortalContent() {
                     <Film className="h-4 w-4 text-purple-400" />
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {availableAuditoriums.slice(0, 4).map((audName, idx) => {
+                    {availableAuditoriums.map((audName, idx) => {
                       const isSelected = effectiveAuditorium === audName
                       return (
                         <button
@@ -745,13 +758,15 @@ function ManagerPortalContent() {
                   Auditorium Seating Tiers & Base Prices
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  {seatTiers.map((t) => (
+                  {seatPlan?.tiers.map((t) => (
                     <div key={t.id} className="p-4 rounded-xl border border-zinc-800 bg-zinc-900/80 space-y-2">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold text-white">{t.name}</span>
                         <span className="font-mono text-sm font-extrabold text-emerald-400">${t.basePrice.toFixed(2)}</span>
                       </div>
-                      <div className="text-[10px] font-mono text-purple-300">{t.seats.join(', ')}</div>
+                      <div className="text-[10px] font-mono text-purple-300">
+                        {seatPlan.seats.filter((s) => s.tier === t.id).map((s) => s.id).join(', ') || 'No seats in this auditorium'}
+                      </div>
                       <p className="text-[11px] text-zinc-400">{t.description}</p>
                     </div>
                   ))}

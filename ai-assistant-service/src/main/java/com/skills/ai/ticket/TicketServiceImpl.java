@@ -78,9 +78,9 @@ public class TicketServiceImpl implements TicketService {
     public Map<String, Object> seatMap(Screening s) {
         Map<String, Object> tiers = new LinkedHashMap<>();
         for (SeatPlan.Tier t : seatPlan.tiers()) {
-            tiers.put(t.id(), Map.of("name", t.name(), "shortName", t.shortName(), "price", t.basePrice(), "description", t.description(), "seats", t.seats()));
+            tiers.put(t.id(), Map.of("name", t.name(), "shortName", t.shortName(), "price", t.basePrice(), "description", t.description()));
         }
-        List<SeatPlan.Seat> seats = seatPlan.seats();
+        List<SeatPlan.Seat> seats = seatPlan.seats(s.auditoriumId());
         List<String> sold = reservations.sold(s);
         List<String> held = reservations.held(s);
         List<String> free = seats.stream().map(SeatPlan.Seat::id).filter(id -> !sold.contains(id) && !held.contains(id)).toList();
@@ -94,15 +94,15 @@ public class TicketServiceImpl implements TicketService {
         map.put("seats", seats);
         map.put("occupiedSeats", sold);
         map.put("lockedSeats", held);
-        map.put("bestSeats", seatPlan.bestTogether(free, 2));
+        map.put("bestSeats", seatPlan.bestTogether(s.auditoriumId(), free, 2));
         map.put("tierCatalog", tiers);
         return map;
     }
 
     @Override
     public Quote quote(UserProfile user, Screening screening, List<String> requested, String promoCode) {
-        List<String> seats = seatPlan.validate(requested);
-        List<SeatPlan.Line> lines = seatPlan.price(seats, screening.format());
+        List<String> seats = seatPlan.validate(screening.auditoriumId(), requested);
+        List<SeatPlan.Line> lines = seatPlan.price(screening, seats);
         BigDecimal subtotal = lines.stream().map(SeatPlan.Line::subtotal).reduce(BigDecimal.ZERO, BigDecimal::add);
         if (promoCode == null || promoCode.isBlank()) {
             return new Quote(lines, subtotal, BigDecimal.ZERO.setScale(2), subtotal, List.of(), List.of());
@@ -120,7 +120,7 @@ public class TicketServiceImpl implements TicketService {
     @Transactional
     public SeatLock hold(UserProfile user, Screening screening, List<String> requested, String replaceToken) {
         screenings.requireOnSale(screening);
-        List<String> seats = seatPlan.validate(requested);
+        List<String> seats = seatPlan.validate(screening.auditoriumId(), requested);
         List<String> previous = replaceToken == null || replaceToken.isBlank() ? List.of()
                 : reservations.releaseHold(replaceToken, user.userId());
         String token = "LOCK-" + UUID.randomUUID();
@@ -139,7 +139,7 @@ public class TicketServiceImpl implements TicketService {
         if (token == null || token.isBlank()) return false;
         List<Screening> held = jdbc.query("SELECT DISTINCT movie_title, show_date, show_time, format, cinema_id "
                 + "FROM seat_reservations WHERE lock_token = ? AND user_id = ?", (rs, i) -> new Screening(
-                rs.getString(1), rs.getObject(2, LocalDate.class), rs.getString(3), rs.getString(4), rs.getString(5), null),
+                rs.getString(1), rs.getObject(2, LocalDate.class), rs.getString(3), rs.getString(4), rs.getString(5), null, null),
                 token, user.userId());
         List<String> seats = reservations.releaseHold(token, user.userId());
         if (seats.isEmpty()) return false;
@@ -160,7 +160,7 @@ public class TicketServiceImpl implements TicketService {
         if (method == null || method == PaymentMethod.CASH) throw ApiException.badRequest("Pay with WALLET or CARD.");
         screenings.requireOnSale(screening);
         DigitalTicket ticket = checkout.process(user,
-                new TicketOrderProcessor.Order(screening, seatPlan.validate(seats), promoCode), method);
+                new TicketOrderProcessor.Order(screening, seatPlan.validate(screening.auditoriumId(), seats), promoCode), method);
         publish("TICKET_ISSUED", screening, ticket.seats());
         return ticket;
     }
@@ -241,7 +241,7 @@ public class TicketServiceImpl implements TicketService {
     }
 
     private static Screening screeningOf(DigitalTicket t) {
-        return new Screening(t.movieTitle(), t.showDate(), t.showTime(), t.format(), t.cinemaId(), t.auditorium());
+        return new Screening(t.movieTitle(), t.showDate(), t.showTime(), t.format(), t.cinemaId(), null, t.auditorium());
     }
 
     private static DigitalTicket map(ResultSet rs, int row) throws SQLException {

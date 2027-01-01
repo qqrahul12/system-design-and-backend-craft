@@ -39,7 +39,8 @@ class UpgradeTest {
             assertThat(db.queryForObject("SELECT total_paid FROM tickets LIMIT 1", BigDecimal.class)).isEqualByComparingTo("49.00");
             assertThat(db.queryForObject("SELECT balance FROM wallets WHERE wallet_id = 'w-negative'", BigDecimal.class)).isEqualByComparingTo("-3.20");
             assertThat(db.queryForObject("SELECT nextval('movies_id_seq')", Long.class)).isEqualTo(346);
-            assertThat(db.queryForObject("SELECT COUNT(*) FROM seats JOIN seat_tiers USING (tier)", Integer.class)).isEqualTo(30);
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM seats JOIN seat_tiers USING (tier)", Integer.class)).isEqualTo(180); // 6 auditoriums
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM auditoriums JOIN screening_formats USING (format)", Integer.class)).isEqualTo(6);
         }
     }
 }

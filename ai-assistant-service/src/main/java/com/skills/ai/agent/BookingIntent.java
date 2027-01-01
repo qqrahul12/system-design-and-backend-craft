@@ -12,10 +12,12 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * What a sentence such as "Book 2 IMAX seats for Dune tomorrow at 7:30 PM with my wallet" asks for.
  * Plain rules, not a model: money moves on this, so the same words must always mean the same thing.
+ * The format is a word to look for in an auditorium's format, or null when none was named.
  */
 record BookingIntent(boolean buy, Movie movie, int seatCount, List<String> seats, LocalDate date, String time, String format,
                      String promoCode, PaymentMethod method, BigDecimal budget, boolean food) {
@@ -64,7 +66,7 @@ record BookingIntent(boolean buy, Movie movie, int seatCount, List<String> seats
 
         return new BookingIntent(buy, movie, seatCount, seats, day,
                 time.find() ? Integer.parseInt(time.group(1)) + ":" + time.group(2) + " " + time.group(3).toUpperCase(Locale.ROOT) + "M" : null,
-                lower.contains("imax") ? "IMAX 70mm" : lower.contains("dolby") ? "Dolby Cinema" : "Standard 4K Laser",
+                Stream.of("IMAX", "DOLBY", "SCREENX").filter(f -> lower.contains(f.toLowerCase(Locale.ROOT))).findFirst().orElse(null),
                 promo.find() ? (promo.group(1) != null ? promo.group(1) : promo.group(2)).toUpperCase(Locale.ROOT) : null,
                 lower.contains("wallet") || lower.contains("cinecash") ? PaymentMethod.WALLET : PaymentMethod.CARD,
                 budget.find() ? new BigDecimal(budget.group(1)) : null,

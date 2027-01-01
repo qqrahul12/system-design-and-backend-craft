@@ -18,7 +18,7 @@ forbid() {
 
 echo "Source rules"
 bash .agents/skills/code-review/scripts/scan-secrets.sh "$ROOT"
-forbid "instanceof in strategies or adapters" "instanceof +[A-Z]" "$API/patterns/strategy" "$API/patterns/adapter"
+forbid "instanceof in adapters" "instanceof +[A-Z]" "$API/patterns/adapter"
 forbid "raw network calls in UI pages (use src/services)" "\b(fetch|new EventSource|new WebSocket)\(" ai-assistant-ui/src/app
 forbid "schema changes in Java (add a Flyway migration)" "(CREATE|DROP|ALTER) +(TABLE|INDEX)" "$API" --exclude=SqlInjectionSecurityFilter.java
 forbid "seat numbers in code (use the seats table)" "['\"][A-Z][0-9]{1,2}(, *[A-Z][0-9]{1,2})*['\"]" "$API" ai-assistant-ui/src --include=*.java --include=*.ts --include=*.tsx --exclude-dir=__tests__

@@ -248,7 +248,6 @@ public class RemoteConfigServiceImpl implements RemoteConfigService {
                 "features.ai_agent_swarm", true,
                 "features.split_bills", true,
                 "features.dynamic_pricing", true,
-                "pricing.surge_multiplier", 1.15,
                 "wallet.presets", List.of(25, 50, 100, 200, 500),
                 "concessions.tenders", List.of(10, 20, 50, 100),
                 "circuit.cancellation_window_hours", 2,

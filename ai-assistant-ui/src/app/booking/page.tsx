@@ -51,6 +51,7 @@ import {
   rbacPolicyEngine,
   ticketService,
   walletService,
+  type Auditorium,
   type CheckoutPaymentMethod,
   type CinemaVenue,
   type Movie,
@@ -77,8 +78,6 @@ import { getCenterLine, getSeatSightline } from '@/lib/seatSightline'
 import { getScreeningDates, getSeatTierStyle, MOVIE_GENRES } from '@/config'
 
 const AI_SEARCH_TIMEOUT_MS = 3500
-/** Offered only while the venues are unavailable */
-const DEFAULT_FORMATS = ['IMAX 70mm', 'Dolby Cinema', 'Standard 4K Laser']
 const getShowtimes = (movie: Movie): string[] =>
   (movie.showtimes ?? '')
     .split(',')
@@ -139,11 +138,10 @@ function getSmartExperienceRecommendation(movie: Movie, venues: CinemaVenue[]): 
     ['Sci-Fi', 'Action', 'Epic'].includes(movie.genre) ||
     /dune|avatar|mickey|oppenheimer|interstellar|blade runner|mad max|matrix/i.test(movie.title)
 
-  const targetVenue =
-    venues.find((v) => v.id === (isLargeFormatEpic ? 'flagship-lincoln' : 'west-end-pavilion')) ?? venues[0]
-  const targetScreen =
-    targetVenue?.screens?.find((s) => s.format?.includes(isLargeFormatEpic ? 'IMAX' : 'Dolby')) ??
-    targetVenue?.screens?.[0]
+  const wantedFormat = isLargeFormatEpic ? 'IMAX' : 'Dolby'
+  const hasFormat = (screen: Auditorium) => screen.format.includes(wantedFormat)
+  const targetVenue = venues.find((v) => v.screens?.some(hasFormat)) ?? venues.find((v) => v.screens?.length)
+  const targetScreen = targetVenue?.screens?.find(hasFormat) ?? targetVenue?.screens?.[0]
   if (!targetVenue || !targetScreen) return null
 
   const audName = targetScreen.name
@@ -223,18 +221,18 @@ export default function BookingPage() {
   const [selectedMovie, setSelectedMovie] = useState<Movie | null>(null)
   const [selectedDate, setSelectedDate] = useState(screeningDates[0].id)
   const [selectedShowtime, setSelectedShowtime] = useState('')
-  const [selectedFormat, setSelectedFormat] = useState('IMAX 70mm')
-  const [selectedCinemaId, setSelectedCinemaId] = useState('flagship-lincoln')
-  const selectedCinema = cinemaVenues.find((c) => c.id === selectedCinemaId)
-  const formats = selectedCinema?.screens?.length
-    ? Array.from(new Set(selectedCinema.screens.map((s) => s.format)))
-    : DEFAULT_FORMATS
+  const [chosenFormat, setSelectedFormat] = useState('')
+  const [chosenCinemaId, setSelectedCinemaId] = useState('')
+  const selectedCinema = cinemaVenues.find((c) => c.id === chosenCinemaId) ?? cinemaVenues[0]
+  const selectedCinemaId = selectedCinema?.id ?? ''
+  const formats = Array.from(new Set(selectedCinema?.screens?.map((s) => s.format)))
+  const selectedFormat = formats.includes(chosenFormat) ? chosenFormat : formats[0] ?? ''
   const auditorium = selectedCinema?.screens?.find((s) => s.format === selectedFormat)?.name
 
   const movieTitle = selectedMovie?.title ?? ''
   const screening = useMemo<Screening | null>(
     () =>
-      movieTitle && selectedShowtime
+      movieTitle && selectedShowtime && selectedCinemaId && selectedFormat
         ? {
             movieTitle,
             showDate: selectedDate,

@@ -2,9 +2,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import AdminPage from '@/app/admin/page'
 import AgentPage from '@/app/agent/page'
+import ManagerPage from '@/app/manager/page'
 
 vi.mock('next/navigation', () => ({
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => new URLSearchParams('tab=theatre'),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   usePathname: () => '/',
 }))
@@ -31,14 +32,21 @@ beforeEach(() => {
   vi.stubGlobal('EventSource', FakeEventSource)
   vi.stubGlobal('WebSocket', class { static OPEN = 1; readyState = 0; close() {} send() {} })
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-    const path = new URL(url, 'http://localhost').pathname
+    const { pathname: path, searchParams } = new URL(url, 'http://localhost')
     paths.push(path)
     const isMe = path.endsWith('/auth/me')
     const isAnalytics = path.includes('/analytics')
     const payload = isMe
-      ? { userId: 'x', email: 'x@b.co', role: 'EXECUTIVE_ADMIN', isAuthenticated: true, permissions: ['ADMIN_ACCESS', 'AGENT_ORCHESTRATE', 'VIEW_BOX_OFFICE'] }
+      ? { userId: 'x', email: 'x@b.co', role: 'EXECUTIVE_ADMIN', isAuthenticated: true, permissions: ['ADMIN_ACCESS', 'MANAGE_THEATRE', 'AGENT_ORCHESTRATE', 'VIEW_BOX_OFFICE'] }
       : isAnalytics
       ? { kpis: { totalGrossRevenue: 1234.5, totalTicketsSold: 3, concessionsRevenue: 1, avgTicketPrice: 20, circuitOccupancyRate: 10, fnbAttachRate: 5, grossChangePct: null, ticketsChangePct: -12 }, genreTrends: [], aiRecommendations: [] }
+      : path.endsWith('/movies/auditoriums')
+      ? [{ id: 'a1', name: 'Grand', format: 'IMAX' }, { id: 'a2', name: 'Studio', format: 'Digital' }]
+      : path.endsWith('/tickets/seat-plan')
+      ? {
+          tiers: [{ id: 'SOFA', name: 'Love Sofa', shortName: 'Sofa', description: '', basePrice: 31 }],
+          seats: [{ id: searchParams.get('auditoriumId') === 'a1' ? 'G1' : 'H9', row: '', number: 1, tier: 'SOFA', viewRank: 1 }],
+        }
       : []
     return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } })
   }))
@@ -68,4 +76,14 @@ it('closes the swarm stream when the page is left', async () => {
   expect(openStreams[0]).toMatchObject({ withCredentials: true, isOpen: true })
   unmount()
   expect(openStreams[0].isOpen).toBe(false)
+})
+
+it('shows the seats and prices of the chosen auditorium', async () => {
+  render(<ManagerPage />)
+  expect(await screen.findByText('Love Sofa')).toBeTruthy()
+  expect(screen.getByText('$31.00')).toBeTruthy()
+  expect(screen.getByText('G1')).toBeTruthy()
+  fireEvent.click(screen.getByTitle('Studio'))
+  expect(await screen.findByText('H9')).toBeTruthy()
+  expect(screen.queryByText('G1')).toBeNull()
 })

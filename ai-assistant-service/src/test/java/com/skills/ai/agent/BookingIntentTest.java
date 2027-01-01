@@ -29,7 +29,7 @@ class BookingIntentTest {
         assertThat(i.seatCount()).isEqualTo(2);
         assertThat(i.date()).isEqualTo(TODAY.plusDays(1));
         assertThat(i.time()).isEqualTo("7:30 PM");
-        assertThat(i.format()).isEqualTo("Dolby Cinema");
+        assertThat(i.format()).isEqualTo("DOLBY");
         assertThat(i.promoCode()).isEqualTo("SQUAD3");
         assertThat(i.method()).isEqualTo(PaymentMethod.WALLET);
         assertThat(i.budget()).isEqualByComparingTo("50");
