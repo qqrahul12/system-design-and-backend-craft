@@ -1,5 +1,5 @@
 # CineMind on one server: website, API, PostgreSQL, Redis, HTTPS and daily backups. See deploy/README.md.
-# Settings come from deploy/.env, which setup.sh writes. Only Caddy is reachable from outside.
+# Needs 1 GB of memory. Settings come from deploy/.env, which setup.sh writes. Only Caddy is reachable from outside.
 name: cinemind
 
 x-common: &common
@@ -17,22 +17,27 @@ services:
 
   ui:
     <<: *common
+    image: ghcr.io/qqrahul12/cinemind-ui:latest
     build:
       context: ../ai-assistant-ui
-      args: # built into the website: rebuild after changing the domain
-        NEXT_PUBLIC_API_URL: https://${DOMAIN}
-        NEXT_PUBLIC_WS_URL: wss://${DOMAIN}
-    mem_limit: 384m
+      args: { NEXT_PUBLIC_API_URL: "" } # the website calls the domain it is opened on
+    environment: { NODE_OPTIONS: --max-old-space-size=128 }
+    mem_limit: 256m
 
   api:
     <<: *common
+    image: ghcr.io/qqrahul12/cinemind-api:latest
     build: ../ai-assistant-service
-    mem_limit: 768m
+    mem_limit: 512m
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cinemind
       SPRING_DATASOURCE_USERNAME: cinemind
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/setup.sh}
       SPRING_DATA_REDIS_HOST: redis
+      # A very small server is slow while it starts: wait instead of giving up, and compile less.
+      SPRING_DATA_REDIS_TIMEOUT: 15s
+      SPRING_DATA_REDIS_CONNECT_TIMEOUT: 15s
+      JAVA_TOOL_OPTIONS: -XX:TieredStopAtLevel=1
       TICKET_HMAC_SECRET: ${TICKET_HMAC_SECRET:?run deploy/setup.sh}
       ALLOWED_ORIGINS: https://${DOMAIN}
       SESSION_COOKIE_SECURE: "true"
@@ -47,7 +52,7 @@ services:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health | grep -q UP"]
       interval: 10s
       timeout: 5s
-      retries: 30
+      retries: 90 # a very small server needs minutes to start
 
   postgres:
     <<: *common

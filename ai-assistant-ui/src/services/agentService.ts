@@ -1,4 +1,4 @@
-import { AI_REQUEST, apiClient, openEventStream, WS_BASE } from './apiClient';
+import { AI_REQUEST, apiClient, openEventStream, openWebSocket } from './apiClient';
 
 export interface AgentPersona {
   id: string;
@@ -72,7 +72,7 @@ export const agentService = {
     openEventStream(`/api/v1/agents/orchestrate/stream?${new URLSearchParams({ objective, model })}`),
 
   /** The browser attaches the session cookie to the WebSocket handshake. */
-  openSocket: (): WebSocket => new WebSocket(`${WS_BASE}/ws/agents`),
+  openSocket: (): WebSocket => openWebSocket('/ws/agents'),
 
   callMcp: (method: string, params?: Record<string, unknown>): Promise<McpResponse> =>
     apiClient.post<McpResponse>('/api/v1/mcp', { jsonrpc: '2.0', id: Date.now(), method, params }, AI_REQUEST),

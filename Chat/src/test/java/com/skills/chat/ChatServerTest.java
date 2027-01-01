@@ -31,9 +31,13 @@ import static org.junit.jupiter.api.Assertions.*;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class ChatServerTest {
 
-    /** Replaces the STOMP library in the page with a recorder that connects immediately. */
+    /**
+     * Replaces the connection libraries in the page with a recorder that connects immediately.
+     * A real SockJS connection would keep the page's only script thread busy, which delays its timers.
+     */
     private static final String FAKE_STOMP = """
             var subscribed = {}, sent = [];
+            SockJS = function () {};
             Stomp = { over: function () { return {
                 connect: function (headers, ready) { ready('CONNECTED'); },
                 subscribe: function (topic, callback) { subscribed[topic] = callback; },
