@@ -217,8 +217,8 @@ export default function BookingPage() {
   const [isSplitModalOpen, setIsSplitModalOpen] = useState(false)
 
   // Screening: one movie, on one date, at one time, in one format, at one cinema
-  const [screeningDates] = useState(() => getScreeningDates())
   const [selectedMovie, setSelectedMovie] = useState<Movie | null>(null)
+  const screeningDates = useMemo(() => getScreeningDates(selectedMovie?.releaseDate), [selectedMovie])
   const [selectedDate, setSelectedDate] = useState(screeningDates[0].id)
   const [selectedShowtime, setSelectedShowtime] = useState('')
   const [chosenFormat, setSelectedFormat] = useState('')
@@ -418,9 +418,9 @@ export default function BookingPage() {
     setLockWarning(null)
     // Opens the next showing from the chosen date on; one that has started can no longer be booked
     const showtimes = customShowtime ? [customShowtime] : getShowtimes(movie)
-    const dates = screeningDates.map((d) => d.id).filter((id) => id >= selectedDate)
-    const next = firstUpcomingShowing(dates, showtimes)
-    if (next) setSelectedDate(next.showDate)
+    const dates = getScreeningDates(movie.releaseDate).map((d) => d.id)
+    const next = firstUpcomingShowing(dates.slice(Math.max(0, dates.indexOf(selectedDate))), showtimes)
+    setSelectedDate(next?.showDate ?? dates[0])
     setSelectedShowtime(next?.showTime ?? showtimes[0] ?? '')
 
     const rec = getSmartExperienceRecommendation(movie, cinemaVenues)

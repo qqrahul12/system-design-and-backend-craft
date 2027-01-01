@@ -44,6 +44,14 @@ check "WebSockets reach the API" '[[ "$(web --http1.1 -m 5 -o /dev/null -w "%{ht
 check "only Caddy has public ports" '[ "$($COMPOSE ps --format "{{.Service}} {{.Ports}}" | grep -- "->" | cut -d" " -f1)" = caddy ]'
 NODE_EXTRA_CA_CERTS="$WORK/ca.crt" E2E_API_URL="https://localhost:${HTTPS##*:}" "$NODE" "$ROOT/test-suite.mjs"
 
+echo "Starting data and passwords"
+load() { $COMPOSE exec -T postgres psql -q -v ON_ERROR_STOP=1 -U cinemind <data/india-launch.sql >/dev/null; }
+login() { web -o /dev/null -w "%{http_code}" -H "Content-Type: application/json" -d "{\"email\":\"priya.sharma@example.com\",\"password\":\"$1\"}" https://localhost/api/v1/auth/login; }
+check "the starting data loads, and a second time changes nothing" 'load && before="$(sql "SELECT COUNT(*) FROM seats")" && load && [ "$(sql "SELECT COUNT(*) FROM seats")" = "$before" ]'
+check "a sample account cannot sign in without a password" '[ "$(login "")" = 401 ]'
+check "set-password.sh lets it sign in" './set-password.sh Priya.Sharma@example.com <<<"$POSTGRES_PASSWORD" >/dev/null && [ "$(login "$POSTGRES_PASSWORD")" = 200 ]'
+check "an unknown account is reported" '! ./set-password.sh nobody@example.com <<<"$POSTGRES_PASSWORD" >/dev/null'
+
 echo "Backup and restore"
 check "the first backup already has the tables" '$COMPOSE exec -T backup sh -c "pg_restore --list /backups/cinemind-*.dump" | has "TABLE DATA public seats"'
 $COMPOSE exec -T backup backup now

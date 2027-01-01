@@ -15,6 +15,16 @@ class CheckoutApiTest extends IntegrationTest {
     private static final String ISSUE = "/api/v1/tickets/issue";
 
     @Test
+    void ticketsAreSoldFromTheReleaseDate() {
+        Client c = patron();
+        jdbc.update("UPDATE movies SET release_date = ? WHERE title = ?", java.time.LocalDate.now().plusDays(3).toString(), movie);
+        assertThat(c.pay(ISSUE, booking("CARD", "A2")).status()).isEqualTo(400); // the day before
+
+        jdbc.update("UPDATE movies SET release_date = ? WHERE title = ?", java.time.LocalDate.now().plusDays(2).toString(), movie);
+        assertThat(c.pay(ISSUE, booking("CARD", "A2")).status()).isEqualTo(200);
+    }
+
+    @Test
     void serverSetsThePriceAndChargesTheWallet() {
         Client c = patron();
         fund(c, "100.00");

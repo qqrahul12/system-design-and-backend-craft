@@ -38,11 +38,17 @@ describe('screening dates', () => {
   })
 
   it('gives every selectable day its ISO date, across a year boundary', () => {
-    expect(getScreeningDates(3, new Date(2026, 11, 31, 12)).map((d) => d.id)).toEqual([
-      '2026-12-31',
-      '2027-01-01',
-      '2027-01-02',
+    expect(getScreeningDates(undefined, new Date(2026, 11, 30, 12)).map((d) => d.id)).toEqual([
+      '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03',
     ])
+  })
+
+  it.each([
+    ['2027-01-21', '2027-01-21'],
+    ['2026-12-01', '2027-01-05'],
+    ['Summer 2027', '2027-01-05'],
+  ])('starts a film released on %s on %s', (releaseDate, first) => {
+    expect(getScreeningDates(releaseDate, new Date(2027, 0, 5, 12))[0].id).toBe(first)
   })
 })
 

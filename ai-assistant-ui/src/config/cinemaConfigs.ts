@@ -1,4 +1,4 @@
-import { toIsoDate } from '@/lib/screening'
+import { screeningStart, toIsoDate } from '@/lib/screening'
 
 /** Colours only. Which tiers exist, their names, seats and prices come from the server. */
 interface SeatTierStyle {
@@ -56,11 +56,14 @@ export interface ScreeningDate {
   dayName: string
 }
 
-export function getScreeningDates(numDays = 5, today = new Date()): ScreeningDate[] {
+/** The next five days, or the first five days of a film that has not opened yet. */
+export function getScreeningDates(releaseDate?: string, now = new Date()): ScreeningDate[] {
+  const opens = screeningStart(releaseDate ?? '', '12:00 AM')
+  const firstDay = opens && opens > now ? opens : now
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-  return Array.from({ length: numDays }, (_, offset) => {
-    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset)
+  return Array.from({ length: 5 }, (_, offset) => {
+    const d = new Date(firstDay.getFullYear(), firstDay.getMonth(), firstDay.getDate() + offset)
     return { id: toIsoDate(d), date: `${months[d.getMonth()]} ${d.getDate()}`, dayName: days[d.getDay()] }
   })
 }

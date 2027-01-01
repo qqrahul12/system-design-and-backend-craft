@@ -13,6 +13,7 @@ let calls: Call[]
 let signedIn: boolean
 let issueStatus: number[]
 let venues: unknown[]
+let releaseDate: string | undefined
 
 const movie = {
   id: 1, title: 'Dune', genre: 'Sci-Fi', rating: 9, year: 2026, duration: '2h', price: 20, aiPick: false,
@@ -37,7 +38,7 @@ function respond(path: string, body: Record<string, unknown>): [number, unknown]
   if (path.endsWith('/auth/me')) {
     return [200, signedIn ? { email: 'a@b.co', role: 'PATRON', isAuthenticated: true, permissions: [] } : { email: '', role: 'GUEST', isAuthenticated: false }]
   }
-  if (path.endsWith('/movies')) return [200, [movie]]
+  if (path.endsWith('/movies')) return [200, [{ ...movie, releaseDate }]]
   if (path.endsWith('/movies/cinemas')) return [200, venues]
   if (path.endsWith('/tickets/seats')) return [200, seatMap]
   if (path.endsWith('/tickets/quote')) return [200, { items: [], subtotal: 50, discount: 0, total: 50, appliedPromos: [], rejectedReasons: [] }]
@@ -62,6 +63,7 @@ beforeEach(() => {
   signedIn = true
   issueStatus = []
   venues = [venue]
+  releaseDate = undefined
   vi.stubGlobal('EventSource', class { addEventListener() {} close() {} })
   Element.prototype.scrollIntoView = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
@@ -121,6 +123,17 @@ describe('BookingPage seat map', () => {
     await pickSeats()
     fireEvent.click(await screen.findByRole('button', { name: 'Select Best Free Seats' }))
     await waitFor(() => expect(callsTo('/tickets/lock').at(-1)?.body.seats).toEqual(['C4', 'G12']))
+  })
+})
+
+describe('BookingPage dates', () => {
+  it('starts on the release date of a film that has not opened yet', async () => {
+    releaseDate = '2027-01-21'
+    render(<BookingPage />)
+    await pickSeats('C3')
+    await waitFor(() => expect(callsTo('/tickets/lock').at(-1)?.body.showDate).toBe('2027-01-21'))
+    expect(screen.getByRole('button', { name: /Jan 21$/ })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Jan 5$/ })).toBeNull()
   })
 })
 
