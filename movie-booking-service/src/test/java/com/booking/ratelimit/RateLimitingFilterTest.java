@@ -18,7 +18,10 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest(classes = {RateLimitingFilterTest.TestConfig.class, RateLimitingFilter.class, RateLimiterConfig.class},
-        properties = "booking.rate-limit.trusted-proxies=10.0.0.1,10.0.0.2")
+        properties = {
+                "booking.rate-limit.trusted-proxies=10.0.0.1,10.0.0.2",
+                "booking.rate-limit.refill-per-second=0.001" // a slow machine must not earn an extra request
+        })
 @AutoConfigureMockMvc
 public class RateLimitingFilterTest {
 

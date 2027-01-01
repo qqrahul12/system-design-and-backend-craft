@@ -101,15 +101,21 @@ class ChatServerTest {
     void typingNotificationsAreDebounced() throws Exception {
         HtmlPage page = openPage();
         page.executeJavaScript("for (var i = 0; i < 10; i++) { $('#message').trigger('keyup'); }");
-        browser.waitForBackgroundJavaScript(1000);
+        finishPageScripts();
         assertEquals(1, ((Number) page.executeJavaScript(
                 "sent.filter(function (d) { return d === '/app/isTyping'; }).length").getJavaScriptResult()).intValue());
     }
 
     private HtmlPage openPage() throws Exception {
         HtmlPage page = browser.getPage("http://localhost:" + port + "/index.html");
+        finishPageScripts(); // jQuery attaches the key handlers in the background
         page.executeJavaScript(FAKE_STOMP);
         return page;
+    }
+
+    /** Returns as soon as nothing is pending. The limit only matters when something hangs. */
+    private void finishPageScripts() {
+        assertEquals(0, browser.waitForBackgroundJavaScript(20_000), "the page's scripts did not finish");
     }
 
     private BlockingQueue<ChatOutMessage> subscribe(String topic) throws Exception {
