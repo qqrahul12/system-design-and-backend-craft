@@ -12,7 +12,9 @@ RUN mvn -B dependency:go-offline -DskipTests || true
 
 # Copy source and package standalone jar
 COPY src ./src
-RUN mvn -B clean package -DskipTests
+RUN mvn -B clean package -DskipTests \
+    && mv target/*.jar target/app.jar \
+    && java -Djarmode=tools -jar target/app.jar extract --destination target/app # starts faster than one packed file
 
 # -----------------------------------------------------------------------------
 # 2. Runtime Stage: Lightweight JRE 21 Container
@@ -24,9 +26,10 @@ WORKDIR /app
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 USER appuser
 
-COPY --from=builder /workspace/target/*.jar app.jar
+COPY --from=builder /workspace/target/app ./
 
 ENV PORT=8080
 EXPOSE 8080
 
-ENTRYPOINT ["sh", "-c", "exec java -XX:MaxRAMPercentage=75.0 -XX:+UseSerialGC -Dserver.port=${PORT:-8080} -jar app.jar"]
+# Half for the heap: the JVM itself needs about 170 MB more
+ENTRYPOINT ["sh", "-c", "exec java -XX:MaxRAMPercentage=50.0 -XX:+UseSerialGC -Dserver.port=${PORT:-8080} -jar app.jar"]

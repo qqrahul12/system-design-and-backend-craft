@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Backs up the database, then builds and starts the newest version of the current branch.
+# Backs up the database, then installs the newest version.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 sudo docker compose exec -T backup backup now
 git pull --ff-only
-sudo docker compose build api # one at a time: a small server has little memory
-sudo docker compose build ui backup
-sudo docker compose up -d --wait --wait-timeout 300
+./start.sh
 sudo docker image prune -f

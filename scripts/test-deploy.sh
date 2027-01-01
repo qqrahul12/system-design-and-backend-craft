@@ -35,7 +35,7 @@ web() { curl -sS --cacert "$WORK/ca.crt" --connect-to "localhost:80:$HTTP" --con
 echo "Website"
 check "http:// goes to https://" '[ "$(web -o /dev/null -w "%{redirect_url}" http://localhost/booking)" = https://localhost/booking ]'
 check "the booking page opens" 'web -f https://localhost/booking | has "<html"'
-check "the website calls this domain" '$COMPOSE exec -T ui grep -rq "https://localhost" .next/static && ! $COMPOSE exec -T ui grep -rq "localhost:8080" .next/static'
+check "the website calls the domain it is opened on" '! $COMPOSE exec -T ui grep -rq "localhost:8080" .next/static'
 check "internal pages are not public" '[ "$(web -o /dev/null -w "%{http_code}" https://localhost/actuator/health)" = 404 ]'
 check "another website cannot call the API" '[ "$(web -o /dev/null -w "%{http_code}" -H "Origin: https://evil.example" https://localhost/api/v1/movies)" = 403 ]'
 check "the session cookie needs HTTPS" 'web -D - -o /dev/null -H "Content-Type: application/json" -d "{\"email\":\"$ADMIN_EMAIL\",\"password\":\"$ADMIN_PASSWORD\"}" https://localhost/api/v1/auth/login | grep -i "^set-cookie" | grep -i secure | has HttpOnly'

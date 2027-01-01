@@ -7,9 +7,13 @@
  * backoff and jitter for transient connection errors and retryable HTTP status codes.
  */
 
-/** The only place the API origin is configured. */
+/** The only place the API origin is configured. Empty means the origin of the page, as in deploy/. */
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080';
-export const WS_BASE = process.env.NEXT_PUBLIC_WS_URL ?? API_BASE.replace(/^http/, 'ws');
+
+/** WebSockets need a full address in older browsers. */
+export function openWebSocket(path: string): WebSocket {
+  return new WebSocket((API_BASE || location.origin).replace(/^http/, 'ws') + path);
+}
 
 /** Opens a Server-Sent Events stream that carries the session cookie. The caller must close it. */
 export function openEventStream(path: string): EventSource {

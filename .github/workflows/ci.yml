@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   secrets:
@@ -68,3 +68,18 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: scripts/test-deploy.sh
+
+  # The images that deploy/start.sh downloads. They contain no settings or secrets.
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [secrets, ai-assistant-service, java-modules, ai-assistant-ui, production-setup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env: { TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: docker compose build api ui && docker compose push api ui
+        working-directory: deploy
+        env: { DOMAIN: unused, POSTGRES_PASSWORD: unused, TICKET_HMAC_SECRET: unused }
