@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { Tag, Plus, RefreshCw, Power } from 'lucide-react'
-import { promoService, type PromoDefinition } from '@/services'
+import { getErrorMessage, promoService, type PromoDefinition } from '@/services'
 
 interface AdminPromosTabProps {
   onNotify: (msg: string, type?: 'success' | 'error' | 'info', title?: string) => void
@@ -23,8 +23,8 @@ export function AdminPromosTab({ onNotify }: AdminPromosTabProps) {
     try {
       const list = await promoService.getAllPromos()
       if (Array.isArray(list)) setPromos(list)
-    } catch (err: any) {
-      onNotify(err?.message || 'Failed to load promotions', 'error', 'Promotions Error')
+    } catch (err: unknown) {
+      onNotify(getErrorMessage(err, 'Failed to load promotions'), 'error', 'Promotions Error')
     } finally {
       setIsLoading(false)
     }
@@ -39,8 +39,8 @@ export function AdminPromosTab({ onNotify }: AdminPromosTabProps) {
       const updated = await promoService.togglePromo(code)
       setPromos((prev) => prev.map((p) => (p.promoCode === code ? updated : p)))
       onNotify(`Promo ${code} is now ${updated.active ? 'ACTIVE' : 'PAUSED'}`, 'success', 'Promo Updated')
-    } catch (err: any) {
-      onNotify(err?.message || 'Failed to toggle promo', 'error', 'Toggle Failed')
+    } catch (err: unknown) {
+      onNotify(getErrorMessage(err, 'Failed to toggle promo'), 'error', 'Toggle Failed')
     }
   }
 
@@ -68,8 +68,8 @@ export function AdminPromosTab({ onNotify }: AdminPromosTabProps) {
       setPromoCode('')
       setTitle('')
       onNotify(`Created AST promotion ${created.promoCode}`, 'success', 'Promo Created')
-    } catch (err: any) {
-      onNotify(err?.message || 'Failed to create promo', 'error', 'Creation Failed')
+    } catch (err: unknown) {
+      onNotify(getErrorMessage(err, 'Failed to create promo'), 'error', 'Creation Failed')
     } finally {
       setIsSubmitting(false)
     }
@@ -100,8 +100,9 @@ export function AdminPromosTab({ onNotify }: AdminPromosTabProps) {
 
       <form onSubmit={handleCreate} className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4 grid grid-cols-1 sm:grid-cols-6 gap-3 items-end">
         <div>
-          <label className="block text-[11px] text-zinc-400 mb-1">Promo Code</label>
+          <label htmlFor="promo-promo-code" className="block text-[11px] text-zinc-400 mb-1">Promo Code</label>
           <input
+            id="promo-promo-code"
             type="text"
             required
             value={promoCode}
@@ -111,8 +112,9 @@ export function AdminPromosTab({ onNotify }: AdminPromosTabProps) {
           />
         </div>
         <div className="sm:col-span-2">
-          <label className="block text-[11px] text-zinc-400 mb-1">Title</label>
+          <label htmlFor="promo-title" className="block text-[11px] text-zinc-400 mb-1">Title</label>
           <input
+            id="promo-title"
             type="text"
             required
             value={title}
@@ -122,8 +124,9 @@ export function AdminPromosTab({ onNotify }: AdminPromosTabProps) {
           />
         </div>
         <div>
-          <label className="block text-[11px] text-zinc-400 mb-1">Action</label>
+          <label htmlFor="promo-action" className="block text-[11px] text-zinc-400 mb-1">Action</label>
           <select
+            id="promo-action"
             value={actionType}
             onChange={(e) => setActionType(e.target.value as 'PERCENT_OFF' | 'FLAT_OFF')}
             className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-2 text-xs text-white"
@@ -134,8 +137,9 @@ export function AdminPromosTab({ onNotify }: AdminPromosTabProps) {
         </div>
         <div className="grid grid-cols-2 gap-2">
           <div>
-            <label className="block text-[11px] text-zinc-400 mb-1">Value</label>
+            <label htmlFor="promo-value" className="block text-[11px] text-zinc-400 mb-1">Value</label>
             <input
+              id="promo-value"
               type="number"
               step="0.5"
               value={actionValue}
@@ -144,8 +148,9 @@ export function AdminPromosTab({ onNotify }: AdminPromosTabProps) {
             />
           </div>
           <div>
-            <label className="block text-[11px] text-zinc-400 mb-1">Min Seats</label>
+            <label htmlFor="promo-min-seats" className="block text-[11px] text-zinc-400 mb-1">Min Seats</label>
             <input
+              id="promo-min-seats"
               type="number"
               min="1"
               value={minSeats}

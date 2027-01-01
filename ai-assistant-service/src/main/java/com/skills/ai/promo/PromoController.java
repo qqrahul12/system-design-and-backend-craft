@@ -33,9 +33,8 @@ public class PromoController {
 
     @PostMapping("/evaluate")
     public ResponseEntity<PromoEvaluationResult> evaluatePromos(@RequestBody PromoEvaluationRequest request) {
-        String effectiveRole = (request.userRole() != null && !request.userRole().isBlank())
-                ? request.userRole()
-                : authService.getCurrentUser().role().name();
+        // The role decides who qualifies, so it comes from the session and not from the request.
+        String effectiveRole = authService.getCurrentUser().role().name();
         PromoEvaluationRequest enriched = new PromoEvaluationRequest(
                 request.movieFormat(),
                 request.seatCount(),

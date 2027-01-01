@@ -1,45 +1,29 @@
 package com.skills.ai.patterns.strategy;
 
 import com.skills.ai.remoteconfig.RemoteConfigService;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.core.annotation.Order;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
-/**
- * Strategy Pattern Concrete Strategy:
- * Applies Remote Config IMAX/Dolby uplift and optional dynamic peak surge.
- */
-@Order(10)
+import java.math.BigDecimal;
+import java.util.Locale;
+
+/** IMAX uses the surge multiplier that administrators set in remote config. */
 @Component
+@RequiredArgsConstructor
 public class ImaxLargeFormatStrategy implements PricingStrategy {
 
-    private final RemoteConfigService remoteConfigService;
-
-    public ImaxLargeFormatStrategy(@Autowired(required = false) RemoteConfigService remoteConfigService) {
-        this.remoteConfigService = remoteConfigService;
-    }
+    private final RemoteConfigService config;
 
     @Override
     public boolean supports(String format) {
-        return format != null && (format.toUpperCase().contains("IMAX") || format.toUpperCase().contains("DOLBY"));
+        return format.toUpperCase(Locale.ROOT).contains("IMAX");
     }
 
     @Override
-    public double calculatePrice(double basePrice, String format, boolean isPeakSurge) {
-        double uplift = (supports(format) && remoteConfigService != null)
-                ? remoteConfigService.getDouble("pricing.imax_uplift", 5.00)
-                : (supports(format) ? 5.00 : 0.0);
-        boolean dynamicEnabled = remoteConfigService == null
-                || remoteConfigService.getBoolean("features.dynamic_pricing", true);
-        double surgeMult = (isPeakSurge && dynamicEnabled)
-                ? (remoteConfigService != null ? remoteConfigService.getDouble("pricing.surge_multiplier", 1.15) : 1.15)
-                : 1.0;
-        return Math.round(((basePrice + uplift) * surgeMult) * 100.0) / 100.0;
-    }
-
-    @Override
-    public String getStrategyName() {
-        return "IMAX_LARGE_FORMAT_PREMIUM";
+    public BigDecimal multiplier() {
+        return config.getBoolean("features.dynamic_pricing", true)
+                ? BigDecimal.valueOf(config.getDouble("pricing.surge_multiplier", 1.15))
+                : BigDecimal.ONE;
     }
 
     @Override

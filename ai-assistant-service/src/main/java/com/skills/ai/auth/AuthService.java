@@ -1,42 +1,54 @@
 package com.skills.ai.auth;
 
-import com.skills.ai.persistence.queries.UserSqlQueries;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.skills.ai.web.ApiException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpSession;
 import lombok.Builder;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
 
 import static com.skills.ai.persistence.queries.UserSqlQueries.*;
 
 /**
- * Service managing authenticated sessions, user profiles, and multi-role switching:
- * VIP_PATRON, EXECUTIVE_ADMIN, CINEMA_MANAGER, AUDITORIUM_USHER, STANDARD_GUEST, ANONYMOUS.
+ * Accounts, sign-in and permission checks.
  *
- * Adheres strictly to Zero Hardcoded Data Policy:
- * All user profile records reside exclusively in PostgreSQL (table 'user_profiles')
- * as the sole authoritative Single Source of Truth (SSOT).
+ * <p>Identity comes only from the server-side session, which holds a user id. The profile,
+ * role and permissions are read from PostgreSQL, so revoking access takes effect at once.
+ * Nothing the client sends (headers, body fields) can select an identity or a role.</p>
  */
 @Slf4j
 @Service
 public class AuthService {
 
     public enum UserRole {
-        VIP_PATRON,
-        EXECUTIVE_ADMIN,
-        CINEMA_MANAGER,
-        AUDITORIUM_USHER,
-        STANDARD_GUEST,
-        ANONYMOUS
+        VIP_PATRON, EXECUTIVE_ADMIN, CINEMA_MANAGER, AUDITORIUM_USHER, STANDARD_GUEST, ANONYMOUS
     }
 
     @Builder
@@ -44,8 +56,7 @@ public class AuthService {
             String userId,
             String fullName,
             String email,
-            @JsonIgnore
-            String passwordHash,
+            @JsonIgnore String passwordHash,
             UserRole role,
             String roleDisplayName,
             String membershipTier,
@@ -53,372 +64,261 @@ public class AuthService {
             String avatarUrl,
             List<String> permissions,
             Instant lastLogin,
-            boolean isAuthenticated
+            @JsonProperty("isAuthenticated") boolean isAuthenticated
     ) {}
 
     public static final UserProfile ANONYMOUS_USER = UserProfile.builder()
             .userId("usr-guest-anon")
             .fullName("Guest Visitor")
-            .email("guest@cinemind.io")
+            .email("")
             .passwordHash("")
             .role(UserRole.ANONYMOUS)
             .roleDisplayName("Guest (Not Signed In)")
             .membershipTier("None")
-            .discountRate(0.0)
             .avatarUrl("")
             .permissions(List.of("VIEW_MOVIES", "VIEW_SHOWTIMES", "CHAT_CONCIERGE"))
-            .lastLogin(null)
             .isAuthenticated(false)
             .build();
 
-    private final JdbcTemplate jdbcTemplate;
-    private final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
-    private final Map<UserRole, UserProfile> personaCatalog = new ConcurrentHashMap<>();
-    private volatile UserRole currentRole = UserRole.VIP_PATRON;
+    /** Roles only an executive administrator may hand out or edit. */
+    private static final Set<UserRole> PRIVILEGED = EnumSet.of(UserRole.EXECUTIVE_ADMIN, UserRole.CINEMA_MANAGER);
 
-    public AuthService(@Autowired(required = false) JdbcTemplate jdbcTemplate) {
-        this.jdbcTemplate = jdbcTemplate;
-        refreshPersonasFromDatabase();
+    /** Hash of the default password once published in this repository. Never accepted again. */
+    private static final String RETIRED_DEFAULT_HASH = "$2a$10$nb893xmrMDBoH8VRVIEr1Olwal7qhPjXZZFn1vYI1DOINoBWZ4ruK";
+
+    private static final String REQUEST_CACHE = AuthService.class.getName() + ".profile";
+
+    private final JdbcTemplate jdbc;
+    private final PasswordEncoder encoder = new BCryptPasswordEncoder();
+    private final String unknownUserHash = encoder.encode(UUID.randomUUID().toString());
+    private final boolean demoPersonas;
+    private final String adminEmail;
+    private final String adminPassword;
+
+    public AuthService(JdbcTemplate jdbc,
+                       @Value("${cinemind.auth.demo-personas:false}") boolean demoPersonas,
+                       @Value("${cinemind.auth.admin-email:}") String adminEmail,
+                       @Value("${cinemind.auth.admin-password:}") String adminPassword) {
+        this.jdbc = jdbc;
+        this.demoPersonas = demoPersonas;
+        this.adminEmail = adminEmail;
+        this.adminPassword = adminPassword;
     }
 
-    /**
-     * Refreshes the local in-memory lookup cache from PostgreSQL (Single Source of Truth).
-     * Zero hardcoded names in Java bytecode.
-     */
-    public synchronized void refreshPersonasFromDatabase() {
-        if (jdbcTemplate != null) {
-            try {
-                List<UserProfile> profiles = jdbcTemplate.query(SELECT_ALL_USERS, this::mapRowToProfile);
-                if (!profiles.isEmpty()) {
-                    personaCatalog.clear();
-                    for (UserProfile p : profiles) {
-                        personaCatalog.put(p.role(), p);
-                    }
-                    log.info("Loaded {} user profiles from database", profiles.size());
-                    return;
-                }
-            } catch (Exception e) {
-                log.warn("Could not load user profiles from database: {}", e.getMessage());
-            }
-        }
+    /** Creates the configured administrator, or resets their password. */
+    @EventListener(ApplicationReadyEvent.class)
+    public void bootstrapAdministrator() {
+        if (demoPersonas) log.warn("Demo personas are ON: anyone can sign in to the seeded accounts.");
+        if (adminEmail.isBlank() || adminPassword.isBlank()) return;
+        checkPassword(adminPassword);
+        jdbc.update(UPSERT_ADMINISTRATOR, "usr-" + UUID.randomUUID(), "Administrator", normalize(adminEmail),
+                encoder.encode(adminPassword), UserRole.EXECUTIVE_ADMIN.name(), "Administrator",
+                String.join(",", getDefaultPermissionsForRole(UserRole.EXECUTIVE_ADMIN)));
+        log.info("Configured administrator account is ready.");
     }
+
+    // ------------------------------------------------------------------ identity
 
     public UserProfile getCurrentUser() {
-        // 1. Check if request specifies role via header (stateless token / header)
-        try {
-            org.springframework.web.context.request.RequestAttributes attribs =
-                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
-            if (attribs instanceof org.springframework.web.context.request.ServletRequestAttributes servletAttribs) {
-                jakarta.servlet.http.HttpServletRequest request = servletAttribs.getRequest();
-                String roleHeader = request.getHeader("X-Role");
-                if (roleHeader == null || roleHeader.isBlank()) {
-                    String authHeader = request.getHeader("Authorization");
-                    if (authHeader != null && authHeader.startsWith("Bearer ")) {
-                        roleHeader = authHeader.substring(7).trim();
-                    }
-                }
-                if (roleHeader != null && !roleHeader.isBlank()) {
-                    UserRole headerRole = UserRole.valueOf(roleHeader.toUpperCase().trim());
-                    if (headerRole == UserRole.ANONYMOUS) {
-                        return ANONYMOUS_USER;
-                    }
-                    UserProfile user = findProfileByRole(headerRole);
-                    if (user != null) {
-                        return user;
-                    }
-                }
-
-                // 2. Check per-client HTTP Session
-                jakarta.servlet.http.HttpSession session = request.getSession(false);
-                if (session != null) {
-                    String sessionRole = (String) session.getAttribute("CINEMIND_ROLE");
-                    if (sessionRole != null && !sessionRole.isBlank()) {
-                        UserRole sRole = UserRole.valueOf(sessionRole.toUpperCase().trim());
-                        if (sRole == UserRole.ANONYMOUS) {
-                            return ANONYMOUS_USER;
-                        }
-                        UserProfile user = findProfileByRole(sRole);
-                        if (user != null) {
-                            return user;
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-
-        // 2. Otherwise return the stateful session persona
-        if (currentRole == UserRole.ANONYMOUS) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken) {
             return ANONYMOUS_USER;
         }
-
-        UserProfile active = findProfileByRole(currentRole);
-        return active != null ? active : ANONYMOUS_USER;
-    }
-
-    public UserProfile findProfileByRole(UserRole role) {
-        if (role == null || role == UserRole.ANONYMOUS) {
-            return ANONYMOUS_USER;
-        }
-
-        // Fast path: memory cache
-        UserProfile cached = personaCatalog.get(role);
-        if (cached != null) {
+        HttpServletRequest request = currentRequest();
+        if (request != null && request.getAttribute(REQUEST_CACHE) instanceof UserProfile cached
+                && cached.userId().equals(auth.getName())) {
             return cached;
         }
-
-        // Authoritative query against database (SSOT)
-        if (jdbcTemplate != null) {
-            try {
-                List<UserProfile> users = jdbcTemplate.query(SELECT_USER_BY_ROLE, this::mapRowToProfile, role.name());
-                if (!users.isEmpty()) {
-                    UserProfile user = users.get(0);
-                    personaCatalog.put(role, user);
-                    return user;
-                }
-            } catch (Exception e) {
-                log.debug("Database user lookup skipped for role {}: {}", role, e.getMessage());
-            }
-        }
-
-        // Return null if persona does not exist in PostgreSQL (SSOT)
-        return null;
+        UserProfile user = findById(auth.getName());
+        if (user == null) return ANONYMOUS_USER;
+        if (request != null) request.setAttribute(REQUEST_CACHE, user);
+        return user;
     }
 
-    public static List<String> getDefaultPermissionsForRole(UserRole role) {
-        if (role == null) return List.of("VIEW_MOVIES");
-        return switch (role) {
-            case EXECUTIVE_ADMIN -> List.of(
-                    "VIEW_BOX_OFFICE", "DYNAMIC_YIELD_SURGE", "CATALOG_MUTATE", "APM_TRACES",
-                    "LLMOPS_TELEMETRY", "RAG_INGESTION", "AGENT_ORCHESTRATE", "ADMIN_ACCESS",
-                    "SCAN_GATE_PASS", "MANAGE_RBAC", "MANAGE_FNB_MENU"
-            );
-            case CINEMA_MANAGER -> List.of(
-                    "VIEW_MOVIES", "BOOK_SEATS", "ORDER_FNB", "VIEW_TICKETS",
-                    "SCAN_GATE_PASS", "DISPATCH_FNB_ORDER", "MANAGE_FNB_MENU",
-                    "MANAGE_THEATRE", "DYNAMIC_YIELD_SURGE", "VIEW_BOX_OFFICE",
-                    "CATALOG_MUTATE", "MANAGE_RBAC", "ADMIN_ACCESS"
-            );
-            case AUDITORIUM_USHER -> List.of(
-                    "SCAN_GATE_PASS", "OVERRIDE_TURNSTILE", "DISPATCH_FNB_ORDER", "WAYFINDER_GUIDE"
-            );
-            case VIP_PATRON -> List.of(
-                    "BOOK_SEATS", "ORDER_FNB", "VIP_RECLINER_ACCESS", "HEATED_SEATS",
-                    "IN_SEAT_DELIVERY", "VIEW_TICKETS", "AGENT_ORCHESTRATE"
-            );
-            case STANDARD_GUEST -> List.of(
-                    "BOOK_SEATS", "ORDER_FNB", "VIEW_TICKETS"
-            );
-            case ANONYMOUS -> List.of(
-                    "VIEW_MOVIES", "VIEW_SHOWTIMES", "CHAT_CONCIERGE"
-            );
-        };
+    public UserProfile findById(String userId) {
+        return first(jdbc.query(SELECT_USER_BY_ID, AuthService::mapRow, userId));
     }
 
     public UserProfile findProfileByEmail(String email) {
-        if (email == null || email.isBlank()) return null;
-        if (jdbcTemplate != null) {
-            try {
-                List<UserProfile> users = jdbcTemplate.query(SELECT_USER_BY_EMAIL, this::mapRowToProfile, email.trim());
-                if (!users.isEmpty()) return users.get(0);
-            } catch (Exception e) {
-                log.debug("Database user lookup by email failed: {}", e.getMessage());
-            }
-        }
-        return personaCatalog.values().stream()
-                .filter(p -> p.email().equalsIgnoreCase(email.trim()))
-                .findFirst()
-                .orElse(null);
-    }
-
-    /**
-     * Authenticates a user by email and raw password using salted BCrypt verification.
-     * Prevents timing attacks and enforces database Single Source of Truth authentication.
-     */
-    public UserProfile authenticateWithPassword(String email, String rawPassword) {
-        if (email == null || email.isBlank() || rawPassword == null || rawPassword.isBlank()) {
-            throw new org.springframework.web.server.ResponseStatusException(
-                    org.springframework.http.HttpStatus.UNAUTHORIZED, "Invalid email or password."
-            );
-        }
-        UserProfile user = findProfileByEmail(email.trim());
-        if (user == null) {
-            log.warn("Authentication failed: User '{}' not found", email.trim());
-            throw new org.springframework.web.server.ResponseStatusException(
-                    org.springframework.http.HttpStatus.UNAUTHORIZED, "Invalid email or password."
-            );
-        }
-        String storedHash = user.passwordHash();
-        if (storedHash == null || storedHash.isBlank() || !passwordEncoder.matches(rawPassword, storedHash)) {
-            log.warn("Authentication failed: Invalid password provided for '{}'", email.trim());
-            throw new org.springframework.web.server.ResponseStatusException(
-                    org.springframework.http.HttpStatus.UNAUTHORIZED, "Invalid email or password."
-            );
-        }
-        this.currentRole = user.role();
-        try {
-            org.springframework.web.context.request.RequestAttributes attribs =
-                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
-            if (attribs instanceof org.springframework.web.context.request.ServletRequestAttributes servletAttribs) {
-                jakarta.servlet.http.HttpSession session = servletAttribs.getRequest().getSession(true);
-                session.setAttribute("CINEMIND_ROLE", user.role().name());
-                session.setAttribute("CINEMIND_USER_ID", user.userId());
-            }
-        } catch (Exception ignored) {}
-        log.info("User successfully authenticated with verified credentials: {} ({})", user.email(), user.role());
-        return user;
+        return email == null || email.isBlank() ? null
+                : first(jdbc.query(SELECT_USER_BY_EMAIL, AuthService::mapRow, normalize(email)));
     }
 
     public boolean isAuthenticated() {
         return getCurrentUser().isAuthenticated();
     }
 
-    public boolean hasRole(UserRole... roles) {
-        UserProfile user = getCurrentUser();
-        if (!user.isAuthenticated()) return false;
-        for (UserRole r : roles) {
-            if (user.role() == r) return true;
-        }
-        return false;
-    }
-
     public boolean hasPermission(String permission) {
         UserProfile user = getCurrentUser();
-        if (!user.isAuthenticated() || user.permissions() == null) return false;
-        return user.permissions().contains(permission);
+        return user.isAuthenticated() && user.permissions().contains(permission);
     }
 
-    public void requireAuthenticated() {
-        if (!isAuthenticated()) {
-            throw new org.springframework.web.server.ResponseStatusException(
-                    org.springframework.http.HttpStatus.UNAUTHORIZED, "Authentication required to access this resource"
-            );
-        }
+    public UserProfile requireAuthenticated() {
+        UserProfile user = getCurrentUser();
+        if (!user.isAuthenticated()) throw ApiException.unauthorized("Please sign in.");
+        return user;
     }
 
-    public void requireRole(UserRole... roles) {
-        requireAuthenticated();
-        if (!hasRole(roles)) {
-            throw new org.springframework.web.server.ResponseStatusException(
-                    org.springframework.http.HttpStatus.FORBIDDEN, "Access denied: Requires role " + Arrays.toString(roles)
-            );
+    public UserProfile requirePermission(String permission) {
+        UserProfile user = requireAuthenticated();
+        if (!user.permissions().contains(permission)) {
+            throw ApiException.forbidden("You do not have permission to do this.");
         }
+        return user;
     }
 
-    public void requirePermission(String permission) {
-        requireAuthenticated();
-        if (!hasPermission(permission)) {
-            throw new org.springframework.web.server.ResponseStatusException(
-                    org.springframework.http.HttpStatus.FORBIDDEN, "Access denied: Missing required permission " + permission
-            );
+    public UserProfile requireRole(UserRole... roles) {
+        UserProfile user = requireAuthenticated();
+        if (!Arrays.asList(roles).contains(user.role())) {
+            throw ApiException.forbidden("You do not have permission to do this.");
         }
+        return user;
+    }
+
+    // ------------------------------------------------------------------ sign in / out
+
+    public UserProfile authenticateWithPassword(String email, String password) {
+        UserProfile user = findProfileByEmail(email);
+        String hash = user == null || user.passwordHash() == null || user.passwordHash().isBlank()
+                ? unknownUserHash : user.passwordHash(); // same work either way, so timing reveals nothing
+        boolean matches = password != null && encoder.matches(password, hash);
+        if (!matches || user == null || encoder.matches(password, RETIRED_DEFAULT_HASH)) {
+            throw ApiException.unauthorized("Invalid email or password.");
+        }
+        return startSession(user);
+    }
+
+    public UserProfile register(String fullName, String email, String password) {
+        checkPassword(password);
+        if (findProfileByEmail(email) != null) throw ApiException.conflict("An account with this email already exists.");
+        String userId = "usr-" + UUID.randomUUID().toString().substring(0, 18);
+        int created = jdbc.update(INSERT_PATRON, userId, fullName.trim(), normalize(email), encoder.encode(password),
+                UserRole.STANDARD_GUEST.name(), "Standard Patron", "General Member",
+                String.join(",", getDefaultPermissionsForRole(UserRole.STANDARD_GUEST)));
+        if (created == 0) throw ApiException.conflict("An account with this email already exists.");
+        return startSession(findById(userId));
+    }
+
+    public boolean demoPersonasEnabled() {
+        return demoPersonas;
     }
 
     public List<UserProfile> getAvailablePersonas() {
-        refreshPersonasFromDatabase();
-        return new ArrayList<>(personaCatalog.values());
+        return demoPersonas ? jdbc.query(SELECT_SEEDED_USERS, AuthService::mapRow) : List.of();
     }
 
     public UserProfile switchRole(UserRole role) {
-        if (role == UserRole.ANONYMOUS) {
-            return logout();
-        }
-        if (role != null) {
-            this.currentRole = role;
-            try {
-                org.springframework.web.context.request.RequestAttributes attribs =
-                        org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
-                if (attribs instanceof org.springframework.web.context.request.ServletRequestAttributes servletAttribs) {
-                    jakarta.servlet.http.HttpSession session = servletAttribs.getRequest().getSession(true);
-                    session.setAttribute("CINEMIND_ROLE", role.name());
-                }
-            } catch (Exception ignored) {}
-            UserProfile user = findProfileByRole(role);
-            log.info("Active user switched to role: {} ({})", role, user.fullName());
-            return user;
-        }
-        return getCurrentUser();
+        if (!demoPersonas) throw ApiException.forbidden("Demo accounts are turned off.");
+        if (role == UserRole.ANONYMOUS) return logout();
+        return getAvailablePersonas().stream().filter(p -> p.role() == role).findFirst()
+                .map(this::startSession)
+                .orElseThrow(() -> ApiException.notFound("No demo account has that role."));
     }
 
     public UserProfile logout() {
-        this.currentRole = UserRole.ANONYMOUS;
-        try {
-            org.springframework.web.context.request.RequestAttributes attribs =
-                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
-            if (attribs instanceof org.springframework.web.context.request.ServletRequestAttributes servletAttribs) {
-                jakarta.servlet.http.HttpSession session = servletAttribs.getRequest().getSession(false);
-                if (session != null) {
-                    session.invalidate();
-                }
-            }
-        } catch (Exception ignored) {}
-        log.info("User logged out. Session transitioned to ANONYMOUS");
+        HttpServletRequest request = currentRequest();
+        HttpSession session = request == null ? null : request.getSession(false);
+        if (session != null) session.invalidate();
+        if (request != null) request.removeAttribute(REQUEST_CACHE);
+        SecurityContextHolder.clearContext();
         return ANONYMOUS_USER;
     }
 
-    public UserProfile upsertUserProfile(UserProfile profile) {
-        if (profile == null || profile.userId() == null) return null;
-        if (jdbcTemplate != null) {
-            String permissionsCsv = (profile.permissions() != null)
-                    ? String.join(",", profile.permissions())
-                    : "";
-            String hash = (profile.passwordHash() != null && !profile.passwordHash().isBlank())
-                    ? profile.passwordHash()
-                    : passwordEncoder.encode("CineMind@2026!");
-            jdbcTemplate.update(
-                    UPSERT_USER_PROFILE,
-                    profile.userId(),
-                    profile.fullName(),
-                    profile.email(),
-                    hash,
-                    profile.role().name(),
-                    profile.roleDisplayName(),
-                    profile.membershipTier(),
-                    profile.discountRate(),
-                    profile.avatarUrl(),
-                    permissionsCsv,
-                    profile.isAuthenticated()
-            );
-            log.info("Upserted user profile: {} ({})", profile.userId(), profile.fullName());
-        }
-        personaCatalog.put(profile.role(), profile);
-        return profile;
+    private UserProfile startSession(UserProfile user) {
+        HttpServletRequest request = currentRequest();
+        if (request == null) throw new IllegalStateException("Signing in needs an HTTP request");
+        request.getSession(true);
+        request.changeSessionId(); // a session id planted before sign-in is useless afterwards
+        SecurityContext context = SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(user.userId(), null, List.of()));
+        SecurityContextHolder.setContext(context);
+        request.getSession().setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY, context);
+        request.setAttribute(REQUEST_CACHE, user);
+        return user;
     }
 
-    private UserProfile mapRowToProfile(ResultSet rs, int rowNum) throws SQLException {
-        String roleStr = rs.getString("role");
-        UserRole role;
-        try {
-            role = UserRole.valueOf(roleStr);
-        } catch (Exception e) {
-            role = UserRole.STANDARD_GUEST;
+    // ------------------------------------------------------------------ account administration
+
+    /** Creates or edits an account. New accounts cannot sign in until a password is set for them. */
+    public void upsertUserProfile(UserProfile profile) {
+        UserProfile actor = requirePermission("MANAGE_RBAC");
+        if (profile.userId() == null || profile.fullName() == null || profile.email() == null || profile.role() == null
+                || profile.role() == UserRole.ANONYMOUS) {
+            throw ApiException.badRequest("userId, fullName, email and a valid role are required.");
         }
-
-        String permsCsv = rs.getString("permissions_csv");
-        List<String> perms = (permsCsv != null && !permsCsv.isBlank())
-                ? Arrays.asList(permsCsv.split(","))
-                : Collections.emptyList();
-
-        String passwordHash = "";
-        try {
-            passwordHash = rs.getString("password_hash");
-        } catch (SQLException ignored) {
-            // Field not present in older queries
+        List<String> allowed = getDefaultPermissionsForRole(profile.role());
+        List<String> permissions = profile.permissions() == null ? allowed : profile.permissions();
+        if (actor.role() != UserRole.EXECUTIVE_ADMIN) {
+            UserProfile existing = findById(profile.userId());
+            if (PRIVILEGED.contains(profile.role()) || (existing != null && PRIVILEGED.contains(existing.role()))
+                    || !allowed.containsAll(permissions)) {
+                throw ApiException.forbidden("Only an executive administrator can manage privileged accounts.");
+            }
         }
+        jdbc.update(UPSERT_USER_PROFILE, profile.userId(), profile.fullName(), normalize(profile.email()), "",
+                profile.role().name(), profile.roleDisplayName(), profile.membershipTier(), profile.discountRate(),
+                profile.avatarUrl(), String.join(",", permissions), true);
+        log.info("Account {} saved with role {} by {}", profile.userId(), profile.role(), actor.userId());
+    }
 
+    public static List<String> getDefaultPermissionsForRole(UserRole role) {
+        return switch (role) {
+            case EXECUTIVE_ADMIN -> List.of(
+                    "VIEW_BOX_OFFICE", "DYNAMIC_YIELD_SURGE", "CATALOG_MUTATE", "APM_TRACES",
+                    "LLMOPS_TELEMETRY", "RAG_INGESTION", "AGENT_ORCHESTRATE", "ADMIN_ACCESS",
+                    "SCAN_GATE_PASS", "MANAGE_RBAC", "MANAGE_FNB_MENU");
+            case CINEMA_MANAGER -> List.of(
+                    "VIEW_MOVIES", "BOOK_SEATS", "ORDER_FNB", "VIEW_TICKETS",
+                    "SCAN_GATE_PASS", "DISPATCH_FNB_ORDER", "MANAGE_FNB_MENU",
+                    "MANAGE_THEATRE", "DYNAMIC_YIELD_SURGE", "VIEW_BOX_OFFICE",
+                    "CATALOG_MUTATE", "MANAGE_RBAC", "ADMIN_ACCESS");
+            case AUDITORIUM_USHER -> List.of(
+                    "SCAN_GATE_PASS", "OVERRIDE_TURNSTILE", "DISPATCH_FNB_ORDER", "WAYFINDER_GUIDE");
+            case VIP_PATRON -> List.of(
+                    "BOOK_SEATS", "ORDER_FNB", "VIP_RECLINER_ACCESS", "HEATED_SEATS",
+                    "IN_SEAT_DELIVERY", "VIEW_TICKETS", "AGENT_ORCHESTRATE");
+            case STANDARD_GUEST -> List.of("BOOK_SEATS", "ORDER_FNB", "VIEW_TICKETS");
+            case ANONYMOUS -> List.of("VIEW_MOVIES", "VIEW_SHOWTIMES", "CHAT_CONCIERGE");
+        };
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private static void checkPassword(String password) {
+        // BCrypt ignores everything past 72 bytes.
+        if (password == null || password.length() < 8 || password.getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw ApiException.badRequest("Password must be 8 to 72 characters.");
+        }
+    }
+
+    private static String normalize(String email) {
+        return email.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static UserProfile first(List<UserProfile> users) {
+        return users.isEmpty() ? null : users.get(0);
+    }
+
+    private static HttpServletRequest currentRequest() {
+        return RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes a ? a.getRequest() : null;
+    }
+
+    private static UserProfile mapRow(ResultSet rs, int rowNum) throws SQLException {
+        String csv = rs.getString("permissions_csv");
         return UserProfile.builder()
                 .userId(rs.getString("user_id"))
                 .fullName(rs.getString("full_name"))
                 .email(rs.getString("email"))
-                .passwordHash(passwordHash)
-                .role(role)
+                .passwordHash(rs.getString("password_hash"))
+                .role(UserRole.valueOf(rs.getString("role")))
                 .roleDisplayName(rs.getString("role_display_name"))
                 .membershipTier(rs.getString("membership_tier"))
                 .discountRate(rs.getDouble("discount_rate"))
                 .avatarUrl(rs.getString("avatar_url"))
-                .permissions(perms)
+                .permissions(csv == null || csv.isBlank() ? List.of()
+                        : Arrays.stream(csv.split(",")).map(String::trim).toList())
                 .lastLogin(Instant.now())
-                .isAuthenticated(rs.getBoolean("is_authenticated"))
+                .isAuthenticated(true)
                 .build();
     }
 }

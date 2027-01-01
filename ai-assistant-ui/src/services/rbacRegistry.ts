@@ -6,7 +6,6 @@ import { UserPersona } from './authService';
  */
 export const Permissions = {
   // Public & Customer Capabilities
-  VIEW_CATALOG: 'VIEW_MOVIES',
   VIEW_SHOWTIMES: 'VIEW_SHOWTIMES',
   CHAT_CONCIERGE: 'CHAT_CONCIERGE',
   BOOK_SEATS: 'BOOK_SEATS',
@@ -47,13 +46,13 @@ export type PermissionValue = (typeof Permissions)[PermissionKey];
  * If multiple permissions are specified, possessing ANY of them grants access (OR policy).
  */
 export const ROUTE_PERMISSION_POLICIES: Record<string, string[]> = {
-  '/booking': [Permissions.VIEW_CATALOG],
-  '/concessions': [Permissions.VIEW_CATALOG],
-  '/chat': [Permissions.CHAT_CONCIERGE],
+  '/booking': [],
+  '/concessions': [],
+  '/chat': [],
   '/tickets': [Permissions.VIEW_TICKETS, Permissions.SCAN_GATE_PASS],
   '/wallet': [Permissions.BOOK_SEATS, Permissions.ORDER_FNB],
   '/split': [Permissions.BOOK_SEATS, Permissions.ORDER_FNB],
-  '/profile': [Permissions.VIEW_CATALOG],
+  '/profile': [],
   '/manager': [
     Permissions.MANAGE_THEATRE,
     Permissions.MANAGE_FNB_MENU,

@@ -1,37 +1,35 @@
 #!/usr/bin/env bash
-set -e
+# Runs the CineMind API with the settings in .env. Without database settings it uses the local containers.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[ -f "$ROOT/.env" ] || { echo "Create .env first: cp .env.example .env"; exit 1; }
 
-echo "=================================================="
-echo "🎬 CineMind AI Platform — Full-Stack Launcher"
-echo "=================================================="
+# Read as data, not as shell code: values may contain & ; or spaces.
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%$'\r'}"
+  [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+  key="${BASH_REMATCH[2]}" value="${BASH_REMATCH[3]}"
+  if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then value="${BASH_REMATCH[1]}"; fi
+  export "$key=$value"
+done < "$ROOT/.env"
 
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[ "${#TICKET_HMAC_SECRET}" -ge 32 ] 2>/dev/null || { echo "Set TICKET_HMAC_SECRET in .env (openssl rand -hex 32)."; exit 1; }
 
-# 1. Load Environment variables
-if [ -f "$PROJECT_ROOT/.env" ]; then
-    echo "🔑 Loading environment variables from .env..."
-    export $(grep -v '^#' "$PROJECT_ROOT/.env" | xargs)
-else
-    echo "⚠️ .env file not found! Make sure GEMINI_API_KEY and GROQ_API_KEY are exported."
-fi
+case "${SPRING_DATASOURCE_URL:-localhost}" in
+  *localhost*|*127.0.0.1*)
+    if [ -z "${SPRING_DATASOURCE_URL:-}" ]; then
+      # Plain docker, so this works without the compose plugin.
+      docker start cinemind-postgres >/dev/null 2>&1 || docker run -d --name cinemind-postgres -p 127.0.0.1:5432:5432 \
+        -e POSTGRES_USER=cinemind -e POSTGRES_PASSWORD=cinemind -e POSTGRES_DB=cinemind -v cinemind-postgres-data:/var/lib/postgresql/data postgres:16-alpine
+      docker start cinemind-redis >/dev/null 2>&1 || docker run -d --name cinemind-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+      until docker exec cinemind-postgres pg_isready -h 127.0.0.1 -U cinemind >/dev/null 2>&1; do sleep 0.5; done
+    fi ;;
+  *)
+    echo "⚠️  .env points at a database that is not on this computer. Starting applies any new migrations to it."
+    read -r -p "Continue? [y/N] " answer
+    [[ "$answer" =~ ^[Yy]$ ]] || exit 1 ;;
+esac
 
-# 2. Check Java version
-echo "☕ Checking Java 21..."
-java -version 2>&1 | head -n 1
-
-# 3. Compile Backend
-echo "🔨 Compiling ai-assistant-service..."
-cd "$PROJECT_ROOT/ai-assistant-service"
-mvn clean compile -q
-
-echo ""
-echo "✅ Compilation successful!"
-echo ""
-echo "To start the backend in this terminal:"
-echo "   mvn spring-boot:run"
-echo ""
-echo "To start the frontend UI in a new terminal:"
-echo "   cd ../ai-assistant-ui"
-echo "   npm install && npm run dev"
-echo ""
-echo "=================================================="
+echo "API: http://localhost:${PORT:-8080}   UI, in another terminal: cd ai-assistant-ui && pnpm install && pnpm dev"
+cd "$ROOT/ai-assistant-service"
+exec mvn -q spring-boot:run

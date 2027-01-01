@@ -67,15 +67,46 @@ public class LruCacheTest {
     }
 
     @Test
-    @DisplayName("Test TTL expiration lazily purges key on get()")
-    void testTtlExpiration() throws InterruptedException {
-        // Put item with past TTL (expired)
-        LruCache<String, String> lruCache = (LruCache<String, String>) cache;
-        lruCache.put("EX1", "VAL1");
+    @DisplayName("Overwriting a key replaces its node, so eviction still follows recency")
+    void updatingAnExistingKeyKeepsTheListConsistent() {
+        cache.put("K1", "old");
+        cache.put("K2", "V2");
+        cache.put("K3", "V3");
+        cache.put("K1", "new"); // K2 is now least recently used
 
-        // Simulating TTL expiration by directly testing expired threshold or waiting
-        // Verify normal get before expiry works
-        assertNotNull(cache.get("EX1"));
+        cache.put("K4", "V4");
+        assertEquals("new", cache.get("K1"));
+        assertNull(cache.get("K2"));
+
+        cache.put("K5", "V5");
+        cache.put("K6", "V6");
+        assertEquals(3, cache.size(), "capacity must hold after an update");
+    }
+
+    @Test
+    @DisplayName("getTimeToLive of an absent key is 0, like the Caffeine adapter")
+    void timeToLiveOfAbsentKey() {
+        assertEquals(0, cache.getTimeToLive("missing"));
+    }
+
+    @Test
+    @DisplayName("clear() waits for the lock that guards the map and the list")
+    void clearIsGuardedByTheLock() throws InterruptedException {
+        LruCache<String, String> lru = new LruCache<>(3);
+        lru.put("K1", "V1");
+        java.util.concurrent.locks.ReentrantLock lock =
+                (java.util.concurrent.locks.ReentrantLock) org.springframework.test.util.ReflectionTestUtils.getField(lru, "lock");
+        Thread clearer = new Thread(lru::clear);
+        lock.lock();
+        try {
+            clearer.start();
+            clearer.join(200);
+            assertTrue(clearer.isAlive(), "clear() must block while another operation holds the lock");
+        } finally {
+            lock.unlock();
+        }
+        clearer.join();
+        assertTrue(lru.isEmpty());
     }
 
     @Test

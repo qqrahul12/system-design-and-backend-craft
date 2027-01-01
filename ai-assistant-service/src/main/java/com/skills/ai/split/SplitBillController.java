@@ -1,95 +1,66 @@
 package com.skills.ai.split;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.skills.ai.auth.AuthService;
+import com.skills.ai.idempotency.IdempotentPayment;
+import com.skills.ai.patterns.adapter.PaymentMethod;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 
-/**
- * REST Controller for SplitMoney group bill splitting, squad expenses, and 1-click settlements.
- */
-@Slf4j
+/** Shared bills for the signed-in user. The payer and the debtor are always the caller. */
 @RestController
 @RequestMapping("/api/v1/split")
 @RequiredArgsConstructor
 public class SplitBillController {
 
-    private final SplitMoneyService splitMoneyService;
-    private final AuthService authService;
+    public record GroupRequest(String name, String description, @JsonAlias("memberUserIds") List<String> memberIds) {}
+    public record CreateRequest(String name, BigDecimal totalAmount, List<String> memberUserIds,
+                                String referenceType, String referenceId) {}
+    public record SettleRequest(String expenseId, PaymentMethod paymentMethod) {}
+
+    private final SplitMoneyService splits;
+    private final AuthService auth;
 
     @GetMapping("/users")
-    public List<SplitUser> listUsers() {
-        return splitMoneyService.listUsers();
+    public List<SplitUser> users() {
+        return splits.listUsers(auth.requireAuthenticated());
     }
 
     @GetMapping("/groups")
-    public List<SplitGroup> listGroups() {
-        return splitMoneyService.listGroups();
+    public List<SplitGroup> groups() {
+        return splits.listGroups(auth.requireAuthenticated());
     }
 
     @PostMapping("/groups")
-    public ResponseEntity<SplitGroup> createGroup(@RequestBody Map<String, Object> req) {
-        String name = (String) req.getOrDefault("name", "CineMind Movie Squad");
-        String desc = (String) req.getOrDefault("description", "Weekend movie outings");
-        @SuppressWarnings("unchecked")
-        List<String> memberIds = (List<String>) req.get("memberIds");
-        SplitGroup group = splitMoneyService.createGroup(name, desc, memberIds);
-        return ResponseEntity.ok(group);
+    public SplitGroup createGroup(@RequestBody GroupRequest r) {
+        return splits.createGroup(auth.requireAuthenticated(), r.name(), r.description(), r.memberIds());
     }
 
     @GetMapping("/expenses")
-    public List<SplitExpense> listExpenses() {
-        return splitMoneyService.listExpenses();
+    public List<SplitExpense> expenses() {
+        return splits.listExpenses(auth.requireAuthenticated());
     }
 
     @PostMapping("/create")
-    public ResponseEntity<SplitExpense> createSplitExpense(@RequestBody Map<String, Object> req) {
-        String name = (String) req.getOrDefault("name", "Movie Outing Bill");
-        Number amt = (Number) req.getOrDefault("totalAmount", 40.0);
-        String payerId = (String) req.getOrDefault("paidByUserId", "usr-marcus");
-        @SuppressWarnings("unchecked")
-        List<String> memberIds = (List<String>) req.get("memberUserIds");
-        String refType = (String) req.getOrDefault("referenceType", "MOVIE_TICKET");
-        String refId = (String) req.getOrDefault("referenceId", "REF-" + System.currentTimeMillis());
-
-        SplitExpense expense = splitMoneyService.splitBill(name, amt.doubleValue(), payerId, memberIds, refType, refId);
-        return ResponseEntity.ok(expense);
+    public SplitExpense create(@RequestBody CreateRequest r) {
+        return splits.splitBill(auth.requireAuthenticated(), r.name(), r.totalAmount(), r.memberUserIds(),
+                r.referenceType(), r.referenceId());
     }
 
+    @IdempotentPayment
     @PostMapping("/settle")
-    public ResponseEntity<Map<String, Object>> settleShare(@RequestBody Map<String, Object> req) {
-        String expenseId = (String) req.get("expenseId");
-        String debtorUserId = (String) req.getOrDefault("debtorUserId", "usr-alex");
-        String paymentMethod = (String) req.getOrDefault("paymentMethod", "WALLET");
-
-        if (expenseId == null || expenseId.isBlank()) {
-            return ResponseEntity.badRequest().body(Map.of("error", "expenseId is required"));
-        }
-
-        try {
-            UserShare share = splitMoneyService.settleShare(expenseId, debtorUserId, paymentMethod);
-            return ResponseEntity.ok(Map.of(
-                    "status", "SETTLED",
-                    "expenseId", expenseId,
-                    "debtorUserId", debtorUserId,
-                    "userName", share.userName(),
-                    "amountSettled", share.shareAmount(),
-                    "paymentMethod", share.paymentMethod(),
-                    "settledAt", share.paidAt().toString()
-            ));
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+    public Map<String, Object> settle(@RequestBody SettleRequest r) {
+        UserShare share = splits.settle(auth.requireAuthenticated(), r.expenseId(), r.paymentMethod());
+        return Map.of("status", "SETTLED", "expenseId", r.expenseId(), "amountSettled", share.shareAmount(),
+                "paymentMethod", share.paymentMethod(), "settledAt", share.paidAt());
     }
 
     @GetMapping("/balances")
-    public ResponseEntity<SplitBalanceSummary> getBalances(
-            @RequestParam(required = false, defaultValue = "usr-marcus") String userId
-    ) {
-        return ResponseEntity.ok(splitMoneyService.getUserBalances(userId));
+    public SplitBalanceSummary balances() {
+        return splits.balances(auth.requireAuthenticated());
     }
 }

@@ -1,38 +1,39 @@
 # 🏛️ System Design & Backend Craft
 
 [![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://www.oracle.com/java/)
-[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.3.1-brightgreen.svg)](https://spring.io/projects/spring-boot)
-[![Redis](https://img.shields.io/badge/Redis-Redisson-red.svg)](https://redis.io/)
+[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.3.4-brightgreen.svg)](https://spring.io/projects/spring-boot)
 [![Resilience4j](https://img.shields.io/badge/Resilience4j-2.2.0-blue.svg)](https://resilience4j.readme.io/)
-[![Build](https://img.shields.io/badge/Build-SUCCESS-success.svg)](#-getting-started)
+[![CI](https://github.com/qqrahul12/system-design-and-backend-craft/actions/workflows/ci.yml/badge.svg)](https://github.com/qqrahul12/system-design-and-backend-craft/actions/workflows/ci.yml)
 
 Welcome to **System Design & Backend Craft** by **Rahul Jain** ([@qqrahul12](https://github.com/qqrahul12)).
 
-This repository is a production-grade showcase of **High-Level System Design (HLD)** architectures, **Low-Level Design (LLD)** implementations, distributed systems theory, and enterprise Java 21 / Spring Boot 3 microservices.
+This repository is a learning project: **system design** guides, **low-level design** implementations, and Java 21 / Spring Boot 3 services. The main one is CineMind, a cinema platform with booking, payments, and AI assistants. Card payments and emails are simulated.
 
 ---
 
 ## 🎯 Featured Microservices & System Components
 
-| Service / Module | Tech Stack | Architectural Highlights |
-| :--- | :--- | :--- |
-| 🧠 **`ai-assistant-service`** & 💻 **`ai-assistant-ui`** | Java 21, Spring AI 1.0, Gemini 3.8 Flash, Groq LPU, Next.js 14, MCP | **Enterprise AI Platform (CineMind)**: Dual-model routing (Gemini for RAG/reasoning + Groq LPU for low-latency tool calls), 768-dim Vector Embeddings RAG pipeline with Cosine Similarity citations, Model Context Protocol (MCP) JSON-RPC 2.0 server endpoint, and LLMOps SHA-256 response caching with active Prompt Injection firewall. |
-| 🎬 **`movie-booking-service`** | Java 21, Spring Boot 3, JPA, Redisson, Resilience4j | High-concurrency Flash Sales seat reservation engine with Pessimistic/Optimistic locking, Redisson Distributed Locks, Token Bucket Rate Limiter, `CompletableFuture` async checkout pipeline, and Resilience4j Circuit Breakers. |
-| ⚡ **`cache`** | Java 21, Caffeine, ReentrantLock | Thread-safe handcrafted `LruCache` with sentinel nodes & `ReentrantLock`, Caffeine Cache Adapter, and Decorator Pattern implementations. |
-| 🏷️ **`promo-service`** | Spring Boot, Dynamic AST Rule Engine | AST-based Rule Evaluator & Stacking Resolver for multi-tenant cart promotions and discount actions. |
-| 💸 **`SplitMoney`** | Java 21, Concurrency | Multi-currency expense-sharing & bill-splitting engine (Splitwise LLD). |
-| 💬 **`Chat`** | WebSockets, Spring | Real-time chat messaging server & presence management. |
-| 🛵 **`food-chain-service`** | Java, Kafka, Redis Geo | High-scale location ingestion & driver dispatch matching engine. |
-| 📁 **`file-manager`** | Java 21 | Distributed file storage chunking & metadata indexer. |
-| 🌤️ **`weather-service`** | Spring Boot | Microservice client & dynamic payload parser. |
-| 🎲 **`dice`** | Java 21 | LLD Snake and Ladder / Board Game Engine. |
-| 👔 **`employee-manager`** | Spring Data JPA | Multi-tenant employee data repository & REST API. |
+| Module | What it does today |
+| :--- | :--- |
+| 🧠 **`ai-assistant-service`** & 💻 **`ai-assistant-ui`** | **CineMind** (Spring Boot, Spring AI, PostgreSQL, Redis, Next.js 14): seat booking with holds and idempotent checkout, wallet, food orders, bill splitting, promo rules, and staff dashboards. AI chat on Gemini with Groq as fallback, RAG with citations, an MCP tool endpoint, a booking agent, a prompt firewall, and response caching. |
+| 🎬 **`movie-booking-service`** | Seat holds with expiry (optimistic, pessimistic, or optional Redisson locking), idempotent checkout through `payment-service` with a circuit breaker, and a per-IP token-bucket rate limiter. No booking REST API yet. |
+| 💳 **`payment-service`** | A charge endpoint with idempotency keys (in memory) and a circuit breaker over a simulated gateway. |
+| 🏷️ **`promo-service`** | Multi-tenant promotions: JSON rule trees, a stacking resolver, and in-memory reserve/commit/release with expiring holds. No authentication. |
+| ⚡ **`cache`** | A hand-written LRU cache with optional expiry, a Caffeine adapter, and decorators. |
+| 💸 **`SplitMoney`** | Group expense splitting with sign-in and cent-exact shares (Spring Boot, PostgreSQL, Next.js). |
+| 💬 **`Chat`** | A single chat room over STOMP/WebSocket, without history. |
+| 🛵 **`food-chain-service`** | An order endpoint with row-locked stock and server-side pricing, on in-memory H2. |
+| 🌤️ **`weather-service`** | An OpenWeather forecast client. Needs `OPENWEATHER_API_KEY`. |
+| 📁 **`file-manager`** | A console tool that lists, creates, and deletes directories. |
+| 👔 **`employee-manager`** | JPA entities for companies, employees, and salaries. No API. |
+| 🎲 **`dice`** | A console dice roller. |
+| 📝 **`learn`** | Practice code: trees, strings, sudoku, and a small JPA model. |
 
 ---
 
 ## 📚 System Design Learning Hub (`.learn/.docs/`)
 
-This repository includes an extensive library of 18 deep-dive architectural reference guides:
+This repository includes a library of 21 architectural reference guides:
 
 | # | Architectural Guide | Key Concepts Covered | Link |
 | :- | :--- | :--- | :--- |
@@ -60,25 +61,33 @@ This repository includes an extensive library of 18 deep-dive architectural refe
 
 ---
 
-## ⚡ Getting Started & Parent Build
+## ⚡ Getting Started
 
-### Prerequisites:
-- **Java 21** (Amazon Corretto / OpenJDK 21)
-- **Maven 3.8+**
-
-### Compile & Test All Modules:
+You need **Java 21**, **Maven 3.8+**, and **Docker** (the tests start PostgreSQL and Redis themselves). The UI needs **Node 20** and **pnpm**.
 
 ```bash
-# Clone repository
 git clone https://github.com/qqrahul12/system-design-and-backend-craft.git
 cd system-design-and-backend-craft
-
-# Compile all 12 modules from parent POM
-mvn clean test-compile
-
-# Run complete test suite across all services
 mvn test
 ```
+
+### Run CineMind
+
+```bash
+cp .env.example .env      # set TICKET_HMAC_SECRET: openssl rand -hex 32
+./start-ai.sh             # API on :8080, with local PostgreSQL and Redis in Docker
+```
+
+```bash
+cd ai-assistant-ui && pnpm install && pnpm dev   # UI on :3000
+```
+
+Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env` to create an administrator, or `DEMO_PERSONAS_ENABLED=true` to try each role with one click.
+AI answers need `GEMINI_API_KEY` or `GROQ_API_KEY`; everything else works without them. A new database has no films: add them as the administrator.
+
+### Contribute
+
+Read [DEVELOPMENT.md](DEVELOPMENT.md), and run `./.agents/skills/code-review/scripts/verify-all.sh` before you push.
 
 ---
 

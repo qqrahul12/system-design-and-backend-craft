@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, Suspense } from 'react'
+import { useState, useEffect, useCallback, Suspense } from 'react'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import {
@@ -31,9 +31,22 @@ import {
   Flame,
   X,
 } from 'lucide-react'
-import { authService, concessionsService, movieService, ticketService, walletService, apiClient, Permissions, rbacPolicyEngine } from '@/services'
-import { formatCurrency, getCurrencySymbol } from '@/services/walletService'
-import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import {
+  authService,
+  concessionsService,
+  getErrorMessage,
+  movieService,
+  Permissions,
+  rbacPolicyEngine,
+  ticketService,
+  type SeatTier,
+  type Auditorium,
+  type ConcessionItem,
+  type Movie,
+} from '@/services'
+import { useAuth, useDemoPersonas } from '@/hooks/useAuth'
+import { Modal } from '@/components/ui/Modal'
+import { AlertBanner, Toast, type ToastMessage } from '@/components/ui/AlertToast'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 
 function ManagerPortalContent() {
@@ -44,14 +57,11 @@ function ManagerPortalContent() {
     initialTab === 'rbac' || initialTab === 'menu' || initialTab === 'theatre' ? initialTab : 'auth'
   )
 
-  const [currentUser, setCurrentUser] = useState<any>(null)
-  const [personas, setPersonas] = useState<any[]>([])
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
+  const { enabled: canSwitchPersona } = useDemoPersonas()
   const [isLoading, setIsLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [toast, setToast] = useState<ToastMessage | null>(null)
-
-  // Auth Flow Manager State
-  const [sessionTtl, setSessionTtl] = useState<'15m' | '1h' | '8h' | '24h'>('1h')
-  const [sessions, setSessions] = useState<any[]>([])
 
   // RBAC Manager State
   const rbacRoles = [
@@ -76,7 +86,7 @@ function ManagerPortalContent() {
     { code: 'VIEW_BOX_OFFICE', label: 'Circuit Gross Box Office Analytics', category: 'Intelligence' },
     { code: 'CATALOG_MUTATE', label: 'Modify Theatrical Release Slate', category: 'Intelligence' },
     { code: 'APM_TRACES', label: 'OpenTelemetry Distributed APM', category: 'Infrastructure' },
-    { code: 'LLMOps_TELEMETRY', label: 'Prompt Injection Defense Metrics', category: 'Infrastructure' },
+    { code: 'LLMOPS_TELEMETRY', label: 'Prompt Injection Defense Metrics', category: 'Infrastructure' },
     { code: 'AGENT_ORCHESTRATE', label: 'Autonomous Swarm Orchestration', category: 'Infrastructure' },
     { code: 'MANAGE_RBAC', label: 'Role-Permission Governance & Tokens', category: 'Infrastructure' },
   ]
@@ -95,8 +105,7 @@ function ManagerPortalContent() {
   }
 
   // F&B Menu Manager State
-  const [menuItems, setMenuItems] = useState<any[]>([])
-  const [kitchenOrders, setKitchenOrders] = useState<any[]>([])
+  const [menuItems, setMenuItems] = useState<ConcessionItem[]>([])
   const [isAddDishOpen, setIsAddDishOpen] = useState(false)
   const [newDish, setNewDish] = useState({
     name: '',
@@ -108,14 +117,14 @@ function ManagerPortalContent() {
   })
 
   // Theatre & Seating State
-  const [movies, setMovies] = useState<any[]>([])
-  const [circuitAuditoriums, setCircuitAuditoriums] = useState<any[]>([])
+  const [movies, setMovies] = useState<Movie[]>([])
+  const [circuitAuditoriums, setCircuitAuditoriums] = useState<Auditorium[]>([])
   const [selectedAuditorium, setSelectedAuditorium] = useState<string>('')
-  const [dynamicSurge, setDynamicSurge] = useState<number>(2.5)
-  const [activeSeatLocks, setActiveSeatLocks] = useState<string[]>(['C3', 'C4', 'D3'])
+  const [isReleasingLocks, setIsReleasingLocks] = useState(false)
 
   // Screen Reallocation State
-  const [reallocatingMovie, setReallocatingMovie] = useState<any | null>(null)
+  const [seatTiers, setSeatTiers] = useState<SeatTier[]>([])
+  const [reallocatingMovie, setReallocatingMovie] = useState<Movie | null>(null)
   const [targetAuditorium, setTargetAuditorium] = useState<string>('')
   const [isReallocating, setIsReallocating] = useState<boolean>(false)
 
@@ -125,10 +134,6 @@ function ManagerPortalContent() {
     : Array.from(new Set(movies.map((m) => m.auditorium).filter(Boolean) as string[]))
 
   const effectiveAuditorium = selectedAuditorium || availableAuditoriums[0] || (circuitAuditoriums[0]?.name ?? '')
-
-  const avgMoviePrice = movies.length > 0
-    ? movies.reduce((acc, m) => acc + (Number(m.price) || 18.5), 0) / movies.length
-    : 18.5
 
   const handleConfirmReallocation = async () => {
     if (!reallocatingMovie || !targetAuditorium || isReallocating) return
@@ -144,8 +149,7 @@ function ManagerPortalContent() {
       showToast(`'${reallocatingMovie.title}' reallocated to ${targetAuditorium}`, 'success', 'Screen Reallocation Complete')
       setReallocatingMovie(null)
     } catch (e) {
-      console.error('Failed to reallocate screen:', e)
-      showToast(`Failed to update auditorium: ${e instanceof Error ? e.message : 'Unknown error'}`, 'error', 'Reallocation Failed')
+      showToast(getErrorMessage(e, 'The auditorium could not be updated'), 'error', 'Reallocation Failed')
     } finally {
       setIsReallocating(false)
     }
@@ -163,63 +167,6 @@ function ManagerPortalContent() {
     })
   }
 
-  const loadData = async () => {
-    setIsLoading(true)
-    try {
-      const u = await authService.getCurrentUser().catch(() => null)
-      setCurrentUser(u)
-
-      const p = await authService.getPersonas().catch(() => [])
-      setPersonas(p)
-      if (Array.isArray(p) && p.length > 0) {
-        setSessions(
-          p
-            .filter((persona: any) => persona.isAuthenticated !== false)
-            .map((persona: any, idx: number) => ({
-              id: `sess-${persona.role.toLowerCase().slice(0, 3)}-${persona.userId || Math.random().toString(36).substring(2, 7)}`,
-              user: persona.fullName,
-              role: persona.role,
-              ip: `10.0.4.${20 + idx}`,
-              device:
-                rbacPolicyEngine.hasPermission(persona, Permissions.ADMIN_ACCESS)
-                  ? 'MacBook Pro (Chrome)'
-                  : rbacPolicyEngine.hasPermission(persona, Permissions.MANAGE_THEATRE)
-                  ? 'Operations Desk Terminal'
-                  : rbacPolicyEngine.hasPermission(persona, Permissions.SCAN_GATE_PASS)
-                  ? 'iPad Turnstile Scanner'
-                  : 'Mobile Safari Client',
-              activeAgo: idx === 0 ? 'Just now' : `${idx * 2}m ago`,
-              status: 'ACTIVE' as const,
-            }))
-        )
-      }
-
-      const [menu, orders, movieList, audList] = await Promise.all([
-        concessionsService.getMenu().catch(() => []),
-        concessionsService.getOrders().catch(() => []),
-        movieService.getMovies().catch(() => []),
-        movieService.getAuditoriums().catch(() => []),
-      ])
-      setMenuItems(menu)
-      setKitchenOrders(orders.slice(0, 8))
-      setMovies(movieList)
-      if (audList && Array.isArray(audList) && audList.length > 0) {
-        setCircuitAuditoriums(audList)
-      }
-
-      const seatData = await ticketService.getAuditoriumSeats('Interstellar', '7:30 PM').catch(() => null)
-      if (seatData?.lockedSeats) {
-        setActiveSeatLocks(seatData.lockedSeats)
-      }
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    loadData()
-  }, [])
-
   const isAuthorized = Boolean(
     currentUser &&
     currentUser.isAuthenticated &&
@@ -232,28 +179,35 @@ function ManagerPortalContent() {
     ])
   )
 
-  const handleElevateRole = async (targetRole = 'CINEMA_MANAGER') => {
+  const loadData = useCallback(async () => {
+    setIsLoading(true)
+    const [menu, movieList, audList, tierList] = await Promise.allSettled([
+      concessionsService.getMenu(),
+      movieService.getMovies(),
+      movieService.getAuditoriums(),
+      ticketService.getSeatTiers(),
+    ])
+    // A failed part keeps its last known data
+    if (menu.status === 'fulfilled') setMenuItems(menu.value)
+    if (movieList.status === 'fulfilled') setMovies(movieList.value)
+    if (audList.status === 'fulfilled') setCircuitAuditoriums(audList.value)
+    if (tierList.status === 'fulfilled') setSeatTiers(tierList.value)
+    const failed = [menu, movieList, audList, tierList].find((r) => r.status === 'rejected')
+    setLoadError(failed ? getErrorMessage((failed as PromiseRejectedResult).reason, 'Some data could not be loaded') : null)
+    setIsLoading(false)
+  }, [])
+
+  useEffect(() => {
+    if (isAuthorized) loadData()
+  }, [isAuthorized, loadData])
+
+  const handleElevateRole = async (targetRole: string) => {
     try {
       const u = await authService.switchRole(targetRole)
-      setCurrentUser(u)
-      showToast(`Switched persona to ${u.name || (u as any).fullName} (${(u as any).roleDisplayName})`)
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new Event('cinemind-auth-changed'))
-      }
-      loadData()
-    } catch (err: unknown) {
-      showToast('Failed to switch persona')
+      showToast(`Switched persona to ${u.fullName || u.name} (${u.roleDisplayName || u.role})`)
+    } catch (err) {
+      showToast(getErrorMessage(err, 'Could not switch persona'), 'error')
     }
-  }
-
-  const handleRevokeSession = (sessionId: string) => {
-    setSessions((prev) => prev.filter((s) => s.id !== sessionId))
-    showToast(`Session ${sessionId} revoked. Access token invalidated in Redis.`)
-  }
-
-  const handleFlushSessions = () => {
-    setSessions((prev) => prev.filter((s) => rbacPolicyEngine.hasPermission(s, Permissions.MANAGE_THEATRE) || rbacPolicyEngine.hasPermission(s, Permissions.ADMIN_ACCESS)))
-    showToast('Global token revocation executed: All patron and usher sessions terminated.')
   }
 
   const handleToggleDishStock = async (dishId: string) => {
@@ -268,15 +222,9 @@ function ManagerPortalContent() {
             : item
         )
       )
-      showToast(`Kitchen inventory status persisted to PostgreSQL: ${(updated?.inStock ?? nextStock) ? 'In Stock' : 'Sold Out'}`)
-    } catch (err: any) {
-      const errMsg = err?.message || ''
-      showToast(
-        errMsg.includes('403')
-          ? 'Access Denied: Requires CINEMA_MANAGER or EXECUTIVE_ADMIN role with MANAGE_FNB_MENU permission'
-          : 'Failed to update stock status in backend',
-        'error'
-      )
+      showToast(`Kitchen inventory status saved: ${(updated?.inStock ?? nextStock) ? 'In Stock' : 'Sold Out'}`)
+    } catch (err) {
+      showToast(getErrorMessage(err, 'The stock status could not be updated'), 'error')
     }
   }
 
@@ -288,31 +236,32 @@ function ManagerPortalContent() {
       category: newDish.category,
       price: Number(newDish.price),
       calories: Number(newDish.calories),
-      dietaryTags: [newDish.dietary],
       dietary: [newDish.dietary],
       genrePairings: ['Action', 'Sci-Fi'],
       description: newDish.description || 'Artisanal kitchen offering created by Cinema General Manager',
       inStock: true,
-      icon: newDish.category === 'BEVERAGES' ? '🥤' : newDish.category === 'HOT_FOOD' ? '🍔' : newDish.category === 'DESSERTS' ? '🍨' : '🍿',
+      icon: newDish.category === 'BEVERAGES' ? '🥤' : newDish.category === 'HOT_FOOD' ? '🍔' : newDish.category === 'SWEETS' ? '🍨' : '🍿',
     }
     try {
       const created = await concessionsService.saveItem(dishPayload)
       setMenuItems((prev) => [created, ...prev])
       setIsAddDishOpen(false)
       setNewDish({ name: '', category: 'POPCORN', price: 14.5, calories: 450, dietary: 'Gluten-Free', description: '' })
-      showToast(`Added '${created.name}' to live Concessions menu in PostgreSQL`)
-    } catch {
-      showToast('Failed to save dish to backend database', 'error')
+      showToast(`Added '${created.name}' to live Concessions menu`)
+    } catch (err) {
+      showToast(getErrorMessage(err, 'The dish could not be saved'), 'error')
     }
   }
 
   const handleForceReleaseLocks = async () => {
+    setIsReleasingLocks(true)
     try {
-      await ticketService.unlockSeats({ lockToken: 'ALL' }).catch(() => {})
-      setActiveSeatLocks([])
-      showToast('All active Redis seat locks flushed successfully across cluster')
-    } catch {
-      showToast('Flushed active seat locks')
+      const { released } = await ticketService.releaseAllLocks()
+      showToast(`Released ${released} seat hold${released === 1 ? '' : 's'}`)
+    } catch (err) {
+      showToast(getErrorMessage(err, 'Seat holds could not be released'), 'error')
+    } finally {
+      setIsReleasingLocks(false)
     }
   }
 
@@ -365,7 +314,7 @@ function ManagerPortalContent() {
       </div>
 
       {/* RBAC Access Shield for Non-Managers */}
-      {!isAuthorized && !isLoading && (
+      {!isAuthorized && !isLoadingAuth && (
         <RbacAccessShield
           title="Cinema Manager Operations Clearance Required"
           requiredPermissions={[
@@ -377,8 +326,11 @@ function ManagerPortalContent() {
           ]}
           currentUser={currentUser}
           description="The Manager Operations Portal requires operational permissions (MANAGE_THEATRE, MANAGE_FNB_MENU, or MANAGE_RBAC) to manage Auth sessions, RBAC matrices, and menus."
-          onRoleSwitched={loadData}
         />
+      )}
+
+      {loadError && isAuthorized && (
+        <AlertBanner type="error" title="Operations data" message={loadError} />
       )}
 
       {/* Authorized Manager View */}
@@ -386,18 +338,18 @@ function ManagerPortalContent() {
         <>
           {/* Navigation Tabs Bar */}
           <div className="flex border-b border-zinc-800 space-x-2">
-            {[
-              { id: 'auth', label: 'Auth Flow Manager', icon: Key, badge: `${sessions.length} Active` },
+            {([
+              { id: 'auth', label: 'Auth Flow Manager', icon: Key, badge: `Session` },
               { id: 'rbac', label: 'RBAC Security Matrix', icon: Shield, badge: '6 Personas' },
               { id: 'menu', label: 'F&B Menu Manager', icon: UtensilsCrossed, badge: `${menuItems.length} Dishes` },
-              { id: 'theatre', label: 'Movie & Theatre / Seats', icon: Film, badge: `${movies.length} Screenings` },
-            ].map((tab) => {
+              { id: 'theatre', label: 'Movie & Theatre / Seats', icon: Film, badge: `${movies.length} Titles` },
+            ] as const).map((tab) => {
               const Icon = tab.icon
               const isActive = activeTab === tab.id
               return (
                 <button
                   key={tab.id}
-                  onClick={() => setActiveTab(tab.id as any)}
+                  onClick={() => setActiveTab(tab.id)}
                   className={`flex items-center gap-2 px-4 py-3 font-semibold text-xs border-b-2 transition ${
                     isActive
                       ? 'border-purple-500 text-white bg-purple-950/20'
@@ -421,116 +373,37 @@ function ManagerPortalContent() {
           {/* TAB 1: AUTH FLOW MANAGER */}
           {activeTab === 'auth' && (
             <div className="space-y-6">
-              {/* Controls bar */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-zinc-400">
-                    <span>Session Expiration Policy</span>
-                    <Clock className="h-4 w-4 text-purple-400" />
-                  </div>
-                  <div className="flex gap-1.5">
-                    {(['15m', '1h', '8h', '24h'] as const).map((ttl) => (
-                      <button
-                        key={ttl}
-                        onClick={() => {
-                          setSessionTtl(ttl)
-                          showToast(`Session TTL updated to ${ttl}`)
-                        }}
-                        className={`flex-1 py-1 rounded-lg text-xs font-mono font-bold transition ${
-                          sessionTtl === ttl
-                            ? 'bg-purple-600 text-white shadow-md shadow-purple-600/30'
-                            : 'bg-zinc-800 text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        {ttl}
-                      </button>
-                    ))}
-                  </div>
-                  <p className="text-[10px] text-zinc-500">Controls token TTL on Redis session store</p>
+              {/* Current session. The backend has no session listing or remote revocation. */}
+              <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 overflow-hidden shadow-xl">
+                <div className="p-4 border-b border-zinc-800 flex items-center gap-2 bg-zinc-900/80">
+                  <Key className="h-4 w-4 text-purple-400" />
+                  <h3 className="text-sm font-bold text-white">Your Session</h3>
                 </div>
-
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-zinc-400">
-                    <span>Rate-Limiting & Defense</span>
-                    <Zap className="h-4 w-4 text-emerald-400" />
+                <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 text-xs">
+                  <div>
+                    <dt className="text-zinc-500">Signed in as</dt>
+                    <dd className="font-semibold text-white mt-0.5">{currentUser?.fullName}</dd>
+                    <dd className="font-mono text-zinc-400">{currentUser?.email}</dd>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                    <span className="text-xs font-bold text-white">Active Defense (Leaky Bucket)</span>
+                  <div>
+                    <dt className="text-zinc-500">Role</dt>
+                    <dd className="font-mono text-purple-300 mt-0.5">{currentUser?.role}</dd>
                   </div>
-                  <p className="text-[10px] text-zinc-500">Blocks brute-force credential stuffing (Max 5/min)</p>
-                </div>
-
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 flex flex-col justify-between">
-                  <div className="flex items-center justify-between text-xs font-semibold text-zinc-400">
-                    <span>Emergency Global Revocation</span>
-                    <AlertTriangle className="h-4 w-4 text-rose-400" />
+                  <div>
+                    <dt className="text-zinc-500">Permissions</dt>
+                    <dd className="font-mono text-zinc-300 mt-0.5 break-words">
+                      {currentUser?.permissions?.join(', ') || 'None'}
+                    </dd>
                   </div>
-                  <button
-                    onClick={handleFlushSessions}
-                    className="w-full mt-2 py-1.5 px-3 rounded-xl bg-rose-950/60 hover:bg-rose-900 text-rose-200 border border-rose-500/40 text-xs font-bold transition flex items-center justify-center gap-2"
+                </dl>
+                <div className="px-4 pb-4">
+                  <Link
+                    href="/logout"
+                    className="inline-flex items-center gap-2 py-1.5 px-3 rounded-xl bg-rose-950/60 hover:bg-rose-900 text-rose-200 border border-rose-500/40 text-xs font-bold transition"
                   >
                     <Unlock className="h-3.5 w-3.5" />
-                    <span>Terminate All Patron Sessions</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Active Sessions Table */}
-              <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 overflow-hidden shadow-xl">
-                <div className="p-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-900/80">
-                  <div className="flex items-center gap-2">
-                    <Key className="h-4 w-4 text-purple-400" />
-                    <h3 className="text-sm font-bold text-white">Active Distributed Auth Sessions</h3>
-                  </div>
-                  <span className="text-xs text-zinc-500 font-mono">Authoritative in Redis & PostgreSQL</span>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-zinc-950/60 text-zinc-400 font-mono uppercase text-[10px] border-b border-zinc-800">
-                      <tr>
-                        <th className="py-3 px-4">Session ID</th>
-                        <th className="py-3 px-4">Patron Persona</th>
-                        <th className="py-3 px-4">Assigned Role</th>
-                        <th className="py-3 px-4">Device & IP</th>
-                        <th className="py-3 px-4">Last Activity</th>
-                        <th className="py-3 px-4">Status</th>
-                        <th className="py-3 px-4 text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-zinc-800/60">
-                      {sessions.map((s) => (
-                        <tr key={s.id} className="hover:bg-zinc-800/30 transition">
-                          <td className="py-3 px-4 font-mono font-bold text-purple-300">{s.id}</td>
-                          <td className="py-3 px-4 font-semibold text-white">{s.user}</td>
-                          <td className="py-3 px-4">
-                            <span className="px-2 py-0.5 rounded font-mono text-[10px] bg-zinc-800 border border-zinc-700 text-zinc-300">
-                              {s.role}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-zinc-400">
-                            <div className="font-mono text-[11px] text-zinc-300">{s.ip}</div>
-                            <div className="text-[10px] text-zinc-500">{s.device}</div>
-                          </td>
-                          <td className="py-3 px-4 text-zinc-400 font-mono text-[11px]">{s.activeAgo}</td>
-                          <td className="py-3 px-4">
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-400 bg-emerald-950/60 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                              {s.status}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-right">
-                            <button
-                              onClick={() => handleRevokeSession(s.id)}
-                              className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-rose-950/80 hover:border-rose-500/40 text-zinc-300 hover:text-rose-300 border border-zinc-700 text-[10px] font-semibold transition"
-                            >
-                              Revoke
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                    <span>End This Session</span>
+                  </Link>
                 </div>
               </div>
             </div>
@@ -550,7 +423,7 @@ function ManagerPortalContent() {
                       Cross-reference roles with security policies enforced across backend controllers & frontend routes
                     </p>
                   </div>
-                  <div className="flex gap-2">
+                  {canSwitchPersona && <div className="flex gap-2">
                     {rbacRoles.slice(0, 3).map((r) => (
                       <button
                         key={r.id}
@@ -560,7 +433,7 @@ function ManagerPortalContent() {
                         Emulate {r.name.split(' ')[0]}
                       </button>
                     ))}
-                  </div>
+                  </div>}
                 </div>
 
                 <div className="overflow-x-auto rounded-xl border border-zinc-800">
@@ -659,7 +532,7 @@ function ManagerPortalContent() {
                     <p className="text-xs text-zinc-400 line-clamp-2">{item.description}</p>
 
                     <div className="flex flex-wrap gap-1">
-                      {(item.dietaryTags || []).map((tag: string) => (
+                      {(item.dietary || []).map((tag: string) => (
                         <span key={tag} className="px-1.5 py-0.2 rounded bg-zinc-800 text-[9px] font-mono text-zinc-300">
                           {tag}
                         </span>
@@ -690,10 +563,10 @@ function ManagerPortalContent() {
 
               {/* Add Dish Modal */}
               {isAddDishOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in">
+                <Modal label="Add concession item" onClose={() => setIsAddDishOpen(false)} className="w-full max-w-md">
                   <form
                     onSubmit={handleCreateDish}
-                    className="w-full max-w-md rounded-2xl border border-zinc-800 bg-[#141414] p-6 space-y-4 shadow-2xl"
+                    className="rounded-2xl border border-zinc-800 bg-[#141414] p-6 space-y-4 shadow-2xl"
                   >
                     <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
                       <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -702,6 +575,7 @@ function ManagerPortalContent() {
                       </h3>
                       <button
                         type="button"
+                        aria-label="Close"
                         onClick={() => setIsAddDishOpen(false)}
                         className="text-zinc-400 hover:text-white"
                       >
@@ -711,8 +585,9 @@ function ManagerPortalContent() {
 
                     <div className="space-y-3 text-xs">
                       <div>
-                        <label className="block text-zinc-400 mb-1">Item Title</label>
+                        <label htmlFor="dish-item-title" className="block text-zinc-400 mb-1">Item Title</label>
                         <input
+                          id="dish-item-title"
                           type="text"
                           required
                           value={newDish.name}
@@ -724,22 +599,24 @@ function ManagerPortalContent() {
 
                       <div className="grid grid-cols-2 gap-3">
                         <div>
-                          <label className="block text-zinc-400 mb-1">Category</label>
+                          <label htmlFor="dish-category" className="block text-zinc-400 mb-1">Category</label>
                           <select
+                            id="dish-category"
                             value={newDish.category}
                             onChange={(e) => setNewDish({ ...newDish, category: e.target.value })}
                             className="w-full rounded-xl bg-zinc-900 border border-zinc-800 px-3 py-2 text-white focus:outline-none"
                           >
                             <option value="POPCORN">POPCORN</option>
                             <option value="HOT_FOOD">HOT_FOOD</option>
-                            <option value="BEVERAGE">BEVERAGE</option>
+                            <option value="BEVERAGES">BEVERAGES</option>
                             <option value="SWEETS">SWEETS</option>
                             <option value="CHAMPAGNE">CHAMPAGNE</option>
                           </select>
                         </div>
                         <div>
-                          <label className="block text-zinc-400 mb-1">Price (USD)</label>
+                          <label htmlFor="dish-price-usd" className="block text-zinc-400 mb-1">Price (USD)</label>
                           <input
+                            id="dish-price-usd"
                             type="number"
                             step="0.5"
                             required
@@ -752,8 +629,9 @@ function ManagerPortalContent() {
 
                       <div className="grid grid-cols-2 gap-3">
                         <div>
-                          <label className="block text-zinc-400 mb-1">Calories</label>
+                          <label htmlFor="dish-calories" className="block text-zinc-400 mb-1">Calories</label>
                           <input
+                            id="dish-calories"
                             type="number"
                             value={newDish.calories}
                             onChange={(e) => setNewDish({ ...newDish, calories: parseInt(e.target.value) })}
@@ -761,8 +639,9 @@ function ManagerPortalContent() {
                           />
                         </div>
                         <div>
-                          <label className="block text-zinc-400 mb-1">Dietary Tag</label>
+                          <label htmlFor="dish-dietary-tag" className="block text-zinc-400 mb-1">Dietary Tag</label>
                           <select
+                            id="dish-dietary-tag"
                             value={newDish.dietary}
                             onChange={(e) => setNewDish({ ...newDish, dietary: e.target.value })}
                             className="w-full rounded-xl bg-zinc-900 border border-zinc-800 px-3 py-2 text-white"
@@ -776,8 +655,9 @@ function ManagerPortalContent() {
                       </div>
 
                       <div>
-                        <label className="block text-zinc-400 mb-1">Description</label>
+                        <label htmlFor="dish-description" className="block text-zinc-400 mb-1">Description</label>
                         <textarea
+                          id="dish-description"
                           rows={2}
                           value={newDish.description}
                           onChange={(e) => setNewDish({ ...newDish, description: e.target.value })}
@@ -803,7 +683,7 @@ function ManagerPortalContent() {
                       </button>
                     </div>
                   </form>
-                </div>
+                </Modal>
               )}
             </div>
           )}
@@ -812,7 +692,7 @@ function ManagerPortalContent() {
           {activeTab === 'theatre' && (
             <div className="space-y-6">
               {/* Theatre Settings Bar */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-2">
                   <div className="flex items-center justify-between text-xs font-semibold text-zinc-400">
                     <span>Auditorium Selector</span>
@@ -842,40 +722,18 @@ function ManagerPortalContent() {
                   </p>
                 </div>
 
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-zinc-400">
-                    <span>Peak Evening Yield Surge</span>
-                    <Flame className="h-4 w-4 text-amber-400" />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-base font-extrabold text-amber-400">+${dynamicSurge.toFixed(2)}</span>
-                    <input
-                      type="range"
-                      min="0.0"
-                      max="5.0"
-                      step="0.5"
-                      value={dynamicSurge}
-                      onChange={(e) => {
-                        setDynamicSurge(parseFloat(e.target.value))
-                        showToast(`Dynamic yield surge set to +$${parseFloat(e.target.value).toFixed(2)}`)
-                      }}
-                      className="w-32 accent-amber-400"
-                    />
-                  </div>
-                  <p className="text-[10px] text-zinc-500">Automated AI yield adjustment for peak screenings</p>
-                </div>
-
                 <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 flex flex-col justify-between">
                   <div className="flex items-center justify-between text-xs font-semibold text-zinc-400">
                     <span>Distributed Redis Locks</span>
-                    <span className="font-mono text-purple-300 font-bold">{activeSeatLocks.length} Locked</span>
+                    <Lock className="h-4 w-4 text-purple-400" />
                   </div>
                   <button
                     onClick={handleForceReleaseLocks}
+                    disabled={isReleasingLocks}
                     className="w-full mt-2 py-1.5 px-3 rounded-xl bg-purple-950/60 hover:bg-purple-900 text-purple-200 border border-purple-500/40 text-xs font-bold transition flex items-center justify-center gap-2"
                   >
                     <Unlock className="h-3.5 w-3.5" />
-                    <span>Flush Stale Distributed Seat Locks</span>
+                    <span>Release All Seat Holds</span>
                   </button>
                 </div>
               </div>
@@ -884,28 +742,19 @@ function ManagerPortalContent() {
               <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-4">
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   <Ticket className="h-4 w-4 text-purple-400" />
-                  Auditorium Seating Tiers & Dynamic Pricing Multipliers
+                  Auditorium Seating Tiers & Base Prices
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  {[
-                    { tier: 'VIP_RECLINER', name: 'VIP Heated Leather Recliner', multiplier: 1.30, seats: 'Rows C & D (Center)', perk: 'Motorized footrest, swivel dinner tray, Dolby Atmos sweet-spot' },
-                    { tier: 'PRIME_RESERVED', name: 'Prime Stadium Reserved', multiplier: 1.05, seats: 'Rows B, C, D (Flanks)', perk: 'Extra 42" legroom, plush rockers, unobstructed sightlines' },
-                    { tier: 'CLASSIC_PLUSH', name: 'Classic Theatrical Rocker', multiplier: 0.80, seats: 'Rows A & E', perk: 'Standard plush cushioning, wide cup holders' },
-                  ].map((t) => {
-                    const calculatedBase = avgMoviePrice * t.multiplier
-                    return (
-                      <div key={t.tier} className="p-4 rounded-xl border border-zinc-800 bg-zinc-900/80 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-bold text-white">{t.name}</span>
-                          <span className="font-mono text-sm font-extrabold text-emerald-400">
-                            ${(calculatedBase + dynamicSurge).toFixed(2)}
-                          </span>
-                        </div>
-                        <div className="text-[10px] font-mono text-purple-300">{t.seats}</div>
-                        <p className="text-[11px] text-zinc-400">{t.perk}</p>
+                  {seatTiers.map((t) => (
+                    <div key={t.id} className="p-4 rounded-xl border border-zinc-800 bg-zinc-900/80 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-white">{t.name}</span>
+                        <span className="font-mono text-sm font-extrabold text-emerald-400">${t.basePrice.toFixed(2)}</span>
                       </div>
-                    )
-                  })}
+                      <div className="text-[10px] font-mono text-purple-300">{t.seats.join(', ')}</div>
+                      <p className="text-[11px] text-zinc-400">{t.description}</p>
+                    </div>
+                  ))}
                 </div>
               </div>
 
@@ -916,7 +765,7 @@ function ManagerPortalContent() {
                     <Film className="h-4 w-4 text-purple-400" />
                     Theatrical Film Slate & Programming Allocation
                   </h3>
-                  <span className="text-xs text-zinc-400 font-mono">{movies.length} Relational Features in PostgreSQL</span>
+                  <span className="text-xs text-zinc-400 font-mono">{movies.length} Titles</span>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -941,10 +790,10 @@ function ManagerPortalContent() {
                             </span>
                           </td>
                           <td className="py-3 px-4 text-zinc-300 font-mono text-[11px]">
-                            {m.auditorium || (circuitAuditoriums[0]?.name ?? 'Unassigned Screen')}
+                            {m.auditorium || 'Unassigned Screen'}
                           </td>
                           <td className="py-3 px-4 font-mono font-bold text-emerald-400">
-                            {m.occupancyRate || 88}%
+                            {m.occupancyRate == null ? '—' : `${m.occupancyRate}%`}
                           </td>
                           <td className="py-3 px-4 text-right">
                             <button
@@ -971,8 +820,11 @@ function ManagerPortalContent() {
 
       {/* Screen Reallocation Modal */}
       {reallocatingMovie && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-lg rounded-2xl border border-purple-500/40 bg-zinc-950 p-6 shadow-2xl space-y-5">
+        <Modal
+          label="Reallocate screen"
+          onClose={() => setReallocatingMovie(null)}
+          className="w-full max-w-lg rounded-2xl border border-purple-500/40 bg-zinc-950 p-6 shadow-2xl space-y-5"
+        >
             <div className="flex items-start justify-between border-b border-zinc-800 pb-3">
               <div>
                 <span className="text-[10px] uppercase font-bold text-purple-400 font-mono tracking-wider">
@@ -980,10 +832,11 @@ function ManagerPortalContent() {
                 </span>
                 <h3 className="text-base font-bold text-white mt-0.5">{reallocatingMovie.title}</h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Current: <span className="font-mono text-purple-300">{reallocatingMovie.auditorium || (circuitAuditoriums[0]?.name ?? 'Unassigned Screen')}</span> • Occupancy: <span className="font-bold text-emerald-400">{reallocatingMovie.occupancyRate || 88}%</span>
+                  Current: <span className="font-mono text-purple-300">{reallocatingMovie.auditorium || 'Unassigned Screen'}</span> • Occupancy: <span className="font-bold text-emerald-400">{reallocatingMovie.occupancyRate == null ? '—' : `${reallocatingMovie.occupancyRate}%`}</span>
                 </p>
               </div>
               <button
+                aria-label="Close"
                 onClick={() => setReallocatingMovie(null)}
                 className="text-zinc-500 hover:text-white p-1 rounded-lg hover:bg-zinc-800 transition"
               >
@@ -992,32 +845,26 @@ function ManagerPortalContent() {
             </div>
 
             <div className="space-y-2">
-              <label className="text-xs font-semibold text-zinc-300 block">
+              <p className="text-xs font-semibold text-zinc-300">
                 Select Target Auditorium & Projection Format:
-              </label>
+              </p>
               <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
                 {(circuitAuditoriums.length > 0
                   ? circuitAuditoriums
-                  : availableAuditoriums.map((name) => ({
-                      id: name,
-                      name,
-                      format: name.includes('IMAX') ? 'IMAX 70mm' : name.includes('Dolby') ? 'Dolby Cinema' : 'Standard Digital',
-                      capacity: 30,
-                      surgeMultiplier: 1.0,
-                      perk: 'Precision Laser Projection',
-                      soundSystem: 'Dolby Atmos',
-                    }))
+                  : availableAuditoriums.map((name): Auditorium => ({ id: name, name, format: '' }))
                 ).map((aud) => {
                   const isSelected = targetAuditorium === aud.name
                   const matchingMovies = movies.filter((m) => m.auditorium === aud.name)
-                  const avgOccupancy = matchingMovies.length > 0
-                    ? Math.round(matchingMovies.reduce((acc, curr) => acc + (curr.occupancyRate || 80), 0) / matchingMovies.length)
-                    : 80
+                  const rates = matchingMovies.flatMap((m) => (m.occupancyRate == null ? [] : [m.occupancyRate]))
+                  const avgOccupancy =
+                    rates.length > 0 ? Math.round(rates.reduce((acc, r) => acc + r, 0) / rates.length) : null
                   return (
-                    <div
+                    <button
+                      type="button"
+                      aria-pressed={isSelected}
                       key={aud.id || aud.name}
                       onClick={() => setTargetAuditorium(aud.name)}
-                      className={`p-3 rounded-xl border cursor-pointer transition ${
+                      className={`w-full text-left p-3 rounded-xl border cursor-pointer transition ${
                         isSelected
                           ? 'bg-purple-950/40 border-purple-500 text-white shadow-md shadow-purple-950/40 ring-1 ring-purple-500'
                           : 'bg-zinc-900/60 border-zinc-800 text-zinc-300 hover:border-zinc-700'
@@ -1032,16 +879,13 @@ function ManagerPortalContent() {
                           <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-zinc-800 text-purple-300 border border-zinc-700">
                             {aud.format}
                           </span>
-                          <span className="text-[10px] text-amber-400 font-mono block mt-0.5">
-                            {aud.surgeMultiplier > 1 ? `+${Math.round((aud.surgeMultiplier - 1) * 100)}% Surge` : 'Standard Yield'}
-                          </span>
                         </div>
                       </div>
                       <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-zinc-800/60 text-[10px] text-zinc-500">
-                        <span>{matchingMovies.length} Active Title{matchingMovies.length === 1 ? '' : 's'} Assigned • {aud.capacity} Recliners</span>
-                        <span className="text-emerald-400 font-mono font-semibold">Avg Occupancy: {avgOccupancy}%</span>
+                        <span>{matchingMovies.length} Active Title{matchingMovies.length === 1 ? '' : 's'} Assigned</span>
+                        <span className="text-emerald-400 font-mono font-semibold">Avg Occupancy: {avgOccupancy === null ? '—' : `${avgOccupancy}%`}</span>
                       </div>
-                    </div>
+                    </button>
                   )
                 })}
               </div>
@@ -1064,8 +908,7 @@ function ManagerPortalContent() {
                 <span>{isReallocating ? 'Reallocating...' : 'Confirm Screen Reallocation'}</span>
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   )

@@ -32,15 +32,17 @@ public class PromptGuardService {
             Pattern.compile("(?i)forget (who you are|your rules|all prior constraints)")
     );
 
-    public record GuardResult(boolean isSafe, String reason) {}
+    /** {@code prompt} is the redacted text, and the only version that may leave this server. */
+    public record GuardResult(boolean isSafe, String reason, String prompt) {}
 
     /**
      * Inspects a user message for prompt injection patterns using Chain of Responsibility.
      */
     public GuardResult inspect(String message) {
         if (message == null || message.isBlank()) {
-            return new GuardResult(true, "OK");
+            return new GuardResult(true, "OK", "");
         }
+        String clean = message;
 
         // 1. Evaluate via Chain of Responsibility pattern
         if (securityFilterChain != null) {
@@ -48,18 +50,19 @@ public class PromptGuardService {
             if (!chainResult.allowed()) {
                 log.warn("[CHAIN OF RESPONSIBILITY BLOCKED] Category: {}, Reason: {}",
                         chainResult.violationCategory(), chainResult.reason());
-                return new GuardResult(false, "PROMPT_INJECTION_DETECTED: " + chainResult.reason());
+                return new GuardResult(false, "PROMPT_INJECTION_DETECTED: " + chainResult.reason(), null);
             }
+            clean = chainResult.sanitizedPrompt();
         }
 
         // 2. Direct regex inspection backup
         for (Pattern p : INJECTION_PATTERNS) {
             if (p.matcher(message).find()) {
                 log.warn("[PROMPT INJECTION DETECTED] Blocked pattern: {}", p.pattern());
-                return new GuardResult(false, "PROMPT_INJECTION_DETECTED: Malicious instruction override detected.");
+                return new GuardResult(false, "PROMPT_INJECTION_DETECTED: Malicious instruction override detected.", null);
             }
         }
 
-        return new GuardResult(true, "OK");
+        return new GuardResult(true, "OK", clean);
     }
 }

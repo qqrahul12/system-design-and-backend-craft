@@ -5,8 +5,8 @@ import {useRouter} from "next/navigation";
 
 export default function SignupForm() {
     const [form, setForm] = useState({
-        firstname: "",
-        lastname: "",
+        firstName: "",
+        lastName: "",
         email: "",
         phoneNumber: "",
         password: ""
@@ -26,14 +26,14 @@ export default function SignupForm() {
             await createUser(form);
             router.push("/");
             setForm({
-                firstname: "",
-                lastname: "",
+                firstName: "",
+                lastName: "",
                 email: "",
                 phoneNumber: "",
                 password: ""
             });
-        } catch (err: any) {
-            alert(err?.message || "Failed to create user.");
+        } catch (err) {
+            alert(err instanceof Error ? err.message : "Failed to create user.");
         } finally {
             setIsLoading(false);
         }
@@ -46,8 +46,8 @@ export default function SignupForm() {
                     <span className="font-medium">First Name</span>
                     <input
                         type="text"
-                        name="firstname"
-                        value={form.firstname}
+                        name="firstName"
+                        value={form.firstName}
                         onChange={handleChange}
                         className="border rounded px-3 py-2 w-full"
                         required
@@ -57,8 +57,8 @@ export default function SignupForm() {
                     <span className="font-medium">Last Name</span>
                     <input
                         type="text"
-                        name="lastname"
-                        value={form.lastname}
+                        name="lastName"
+                        value={form.lastName}
                         onChange={handleChange}
                         className="border rounded px-3 py-2 w-full"
                         required
@@ -92,6 +92,7 @@ export default function SignupForm() {
                 <input
                     type="password"
                     name="password"
+                    minLength={8}
                     value={form.password}
                     onChange={handleChange}
                     className="border rounded px-3 py-2 w-full"

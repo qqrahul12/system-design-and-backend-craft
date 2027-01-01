@@ -11,7 +11,6 @@ export const STATIC_CONFIG_FALLBACKS: RemoteConfigDictionary = {
   'features.split_bills': true,
   'features.dynamic_pricing': true,
   'pricing.surge_multiplier': 1.15,
-  'pricing.imax_uplift': 5.0,
   'wallet.presets': [...TOP_UP_PRESETS],
   'concessions.tenders': [...QUICK_CASH_TENDERS],
   'circuit.cancellation_window_hours': 2,

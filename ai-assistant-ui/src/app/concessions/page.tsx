@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, Suspense } from 'react'
+import { useState, useEffect, useCallback, useMemo, Suspense } from 'react'
 import { useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import {
@@ -38,60 +38,157 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import {
-  splitService,
-  authService,
+  ApiError,
   concessionsService,
-  ticketService,
-  walletService,
-  movieService,
+  formatCurrency,
+  getErrorMessage,
+  notifyAuthChanged,
+  openLiveStream,
+  ORDER_EVENTS_PATH,
   Permissions,
   rbacPolicyEngine,
+  ticketService,
+  walletService,
+  type CheckoutPaymentMethod,
+  type ConcessionCombo,
+  type ConcessionDiscount,
+  type ConcessionItem,
+  type ConcessionOrder,
+  type ConcessionQuote,
+  type PlaceConcessionOrderRequest,
+  type Ticket as UserTicket,
 } from '@/services'
-import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import { AlertBanner, Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import { Modal } from '@/components/ui/Modal'
+import { SignInPromptModal } from '@/components/booking/SignInPromptModal'
+import { SplitBillModal } from '@/components/split/SplitBillModal'
+import { useAuth } from '@/hooks/useAuth'
+import { useCheckoutKey } from '@/hooks/useCheckoutKey'
+import { useConcessionsQuote } from '@/hooks/useConcessionsQuote'
 import { useRemoteConfig } from '@/hooks/useRemoteConfig'
-import { FNB_CATEGORIES, DIETARY_OPTIONS, POS_DISCOUNT_PRESETS, QUICK_CASH_TENDERS } from '@/config'
-
-const API_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
-    : 'http://localhost:8080'
-
-interface ConcessionItem {
-  id: string
-  name: string
-  category: string
-  price: number
-  calories: number
-  icon: string
-  dietary?: string[]
-  dietaryTags?: string[]
-  genrePairings?: string[]
-  description: string
-  inStock?: boolean
-}
-
-interface ConcessionCombo {
-  id: string
-  name: string
-  items: ConcessionItem[]
-  originalPrice: number
-  comboPrice: number
-  savings: number
-  aiRationale: string
-  matchedGenre: string
-}
-
-interface UserTicket {
-  ticketId: string
-  movieTitle: string
-  showTime?: string
-  format?: string
-  auditorium?: string
-  seats: string[]
-  status?: string
-}
+import { DIETARY_OPTIONS, QUICK_CASH_TENDERS } from '@/config'
 
 const GENRES = ['Sci-Fi', 'Action', 'Drama', 'Epic', 'Horror', 'Romance']
+const PICKUP_COUNTER = 'Express VIP Pickup Counter'
+const POS_PICKUP = 'Counter Pickup'
+
+const GENRE_KEYWORDS: [genre: string, pattern: RegExp][] = [
+  ['Sci-Fi', /dune|interstellar|sci-fi|tron|matrix/i],
+  ['Drama', /oppenheimer|drama|godfather/i],
+  ['Horror', /horror|alien|conjuring|nosferatu/i],
+  ['Epic', /epic|lord of the rings/i],
+  ['Romance', /romance|love/i],
+]
+const genreOf = (title: string) => GENRE_KEYWORDS.find(([, pattern]) => pattern.test(title))?.[0] ?? 'Action'
+
+type OrderStage = 'PREPARING' | 'READY' | 'DELIVERED'
+const orderStage = (status: string): OrderStage =>
+  status === 'DELIVERED' ? 'DELIVERED' : status === 'PREPARING' ? 'PREPARING' : 'READY'
+
+const seatDestination = (auditorium: string, seats: string[]) =>
+  `${auditorium ? `${auditorium}, ` : ''}${seats.length > 1 ? 'Seats' : 'Seat'} ${seats.join(', ')}`
+
+interface PosReceipt {
+  order: ConcessionOrder
+  quote: ConcessionQuote
+  cashier: string
+  paymentType: PosTender
+  cashTendered: number
+}
+
+type PosTender = 'CARD' | 'CASH'
+
+const upsertOrder = (orders: ConcessionOrder[], order: ConcessionOrder) =>
+  orders.some((o) => o.orderId === order.orderId)
+    ? orders.map((o) => (o.orderId === order.orderId ? order : o))
+    : [order, ...orders]
+
+const playKitchenChime = (kind: 'order' | 'plated' | 'delivered') => {
+  if (typeof window === 'undefined') return
+  try {
+    const AudioCtx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    if (kind === 'order') {
+      osc.frequency.setValueAtTime(440, ctx.currentTime)
+      gain.gain.setValueAtTime(0.06, ctx.currentTime)
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15)
+      osc.start(ctx.currentTime)
+      osc.stop(ctx.currentTime + 0.15)
+    } else if (kind === 'plated') {
+      osc.frequency.setValueAtTime(523.25, ctx.currentTime)
+      osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.1)
+      gain.gain.setValueAtTime(0.08, ctx.currentTime)
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3)
+      osc.start(ctx.currentTime)
+      osc.stop(ctx.currentTime + 0.3)
+    } else if (kind === 'delivered') {
+      osc.frequency.setValueAtTime(523.25, ctx.currentTime)
+      osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.08)
+      osc.frequency.setValueAtTime(783.99, ctx.currentTime + 0.16)
+      osc.frequency.setValueAtTime(1046.5, ctx.currentTime + 0.24)
+      gain.gain.setValueAtTime(0.09, ctx.currentTime)
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45)
+      osc.start(ctx.currentTime)
+      osc.stop(ctx.currentTime + 0.45)
+    }
+  } catch {
+    // Sound is optional
+  }
+}
+
+/** Price of the tray as quoted by the server. */
+function QuoteLines({
+  quote,
+  isQuoting,
+  error,
+  onRetry,
+  totalLabel,
+}: {
+  quote: ConcessionQuote | null
+  isQuoting: boolean
+  error: string | null
+  onRetry: () => void
+  totalLabel: string
+}) {
+  if (error) {
+    return (
+      <div role="alert" className="text-rose-300">
+        {error}{' '}
+        <button type="button" onClick={onRetry} className="font-semibold underline">
+          Retry
+        </button>
+      </div>
+    )
+  }
+  if (!quote) return <p className="text-zinc-500">{isQuoting ? 'Getting the price...' : 'Add items to see the price.'}</p>
+  return (
+    <>
+      <div className="flex justify-between">
+        <span>Subtotal</span>
+        <span className="text-white">${quote.subtotal.toFixed(2)}</span>
+      </div>
+      {quote.discount > 0 && (
+        <div className="flex justify-between text-amber-400">
+          <span>Discount</span>
+          <span>-${quote.discount.toFixed(2)}</span>
+        </div>
+      )}
+      <div className="flex justify-between">
+        <span>Tax</span>
+        <span className="text-white">${quote.tax.toFixed(2)}</span>
+      </div>
+      <div className="flex justify-between font-bold text-sm text-white pt-1 border-t border-zinc-800">
+        <span>{totalLabel}</span>
+        <span className="text-emerald-400 font-mono">${quote.total.toFixed(2)}</span>
+      </div>
+    </>
+  )
+}
 
 function ConcessionsContent() {
   const searchParams = useSearchParams()
@@ -103,334 +200,190 @@ function ConcessionsContent() {
   const splitBillsEnabled = isFeatureEnabled('features.split_bills', true)
   const cashTenderPresets = getRemoteConfig<number[]>('concessions.tenders', [...QUICK_CASH_TENDERS])
 
+  const { user: currentUser, isAuthenticated } = useAuth()
+  const hasDispatchPerm = rbacPolicyEngine.hasPermission(currentUser, Permissions.DISPATCH_FNB_ORDER)
+  const isManager = rbacPolicyEngine.hasPermission(currentUser, Permissions.MANAGE_FNB_MENU)
+  const isStaff = hasDispatchPerm || isManager
+  const userId = currentUser?.userId
+
   const [menu, setMenu] = useState<ConcessionItem[]>([])
+  const [menuError, setMenuError] = useState<string | null>(null)
   const [combos, setCombos] = useState<ConcessionCombo[]>([])
-  const [selectedGenre, setSelectedGenre] = useState(
-    movieParam && (movieParam.toLowerCase().includes('dune') || movieParam.toLowerCase().includes('interstellar'))
-      ? 'Sci-Fi'
-      : 'Action'
-  )
-  const [partySize, setPartySize] = useState(2)
-  const [selectedCategory, setSelectedCategory] = useState<string>('ALL')
-  const [selectedDietary, setSelectedDietary] = useState<string>('ALL')
+  const [selectedGenre, setSelectedGenre] = useState(movieParam ? genreOf(movieParam) : 'Action')
+  const [selectedCategory, setSelectedCategory] = useState('ALL')
+  const [selectedDietary, setSelectedDietary] = useState('ALL')
   const [cart, setCart] = useState<Record<string, number>>({})
-  const [isLoadingCombos, setIsLoadingCombos] = useState(false)
   const [toast, setToast] = useState<ToastMessage | null>(null)
 
-  // Active Movie Passes & Seat Selector State
+  // Passes of the patron, used as delivery destinations
   const [userTickets, setUserTickets] = useState<UserTicket[]>([])
   const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null)
+  const [deliverySeat, setDeliverySeat] = useState(() => {
+    const seats = (seatsParam ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+    return seats.length > 0 ? seatDestination(auditoriumParam ?? '', seats) : PICKUP_COUNTER
+  })
+  const activeTicket = userTickets.find((t) => t.ticketId === selectedTicketId) ?? userTickets[0] ?? null
 
-  // Checkout & Live Kitchen Tracker State
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false)
+  const [isSignInPromptOpen, setIsSignInPromptOpen] = useState(false)
+  const [isSplitModalOpen, setIsSplitModalOpen] = useState(false)
   const [isPlacingOrder, setIsPlacingOrder] = useState(false)
-  const [deliverySeat, setDeliverySeat] = useState(
-    seatsParam
-      ? `${auditoriumParam ? auditoriumParam + ', ' : ''}Seat ${seatsParam.split(',')?.[0]}`
-      : 'Express VIP Pickup Counter'
-  )
-  const [activeOrder, setActiveOrder] = useState<{
-    orderId: string
-    total: number
-    seat: string
-    itemsCount: number
-    status: 'PREPARING' | 'READY' | 'DELIVERED'
-    estimatedMinutes: number
-  } | null>(null)
-  const [allOrders, setAllOrders] = useState<any[]>([])
+  const [allOrders, setAllOrders] = useState<ConcessionOrder[]>([])
+  const [ordersError, setOrdersError] = useState<string | null>(null)
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null)
+  const activeOrder = allOrders.find((o) => o.orderId === activeOrderId) ?? null
   const [isOrderHistoryOpen, setIsOrderHistoryOpen] = useState(false)
-  const [liveStreamConnected, setLiveStreamConnected] = useState<boolean>(false)
-  const [isAdvancingStatus, setIsAdvancingStatus] = useState<boolean>(false)
-  const [paymentMethod, setPaymentMethod] = useState<'WALLET' | 'CARD'>('WALLET')
-  const [walletBalance, setWalletBalance] = useState<number>(175.00)
-  const [currentUser, setCurrentUser] = useState<any>(null)
-  const [personas, setPersonas] = useState<any[]>([])
-  const [circuitAuditoriums, setCircuitAuditoriums] = useState<any[]>([])
+  const [liveStreamConnected, setLiveStreamConnected] = useState(false)
+  const [isAdvancingStatus, setIsAdvancingStatus] = useState(false)
+  const [paymentMethod, setPaymentMethod] = useState<CheckoutPaymentMethod>('WALLET')
+  const [walletBalance, setWalletBalance] = useState<number | null>(null)
 
-  // Staff POS Counter Mode State
-  // Role-Aligned Concessions Mode: Patron Self-Order vs Staff POS Counter vs Usher Delivery Checklist
+  // Staff see the counter terminal or the delivery run sheet, patrons the self-service studio
   const [concessionsViewMode, setConcessionsViewMode] = useState<'PATRON' | 'POS_COUNTER' | 'USHER_DISPATCH'>('PATRON')
-  const [usherAuditoriumFilter, setUsherAuditoriumFilter] = useState<string>('ALL')
+  const effectiveViewMode = !isStaff
+    ? 'PATRON'
+    : !isManager && concessionsViewMode === 'POS_COUNTER'
+    ? 'USHER_DISPATCH'
+    : concessionsViewMode
+  const [usherAuditoriumFilter, setUsherAuditoriumFilter] = useState('ALL')
   const [posCustomerType, setPosCustomerType] = useState<'WALK_UP' | 'PATRON_SEAT'>('WALK_UP')
-  const [posCustomerName, setPosCustomerName] = useState<string>('Walk-up Guest')
-  const [posDiscountType, setPosDiscountType] = useState<'NONE' | 'STAFF_20' | 'VIP_COMP'>('NONE')
-  const [cashTendered, setCashTendered] = useState<number>(0)
-  const [posPaymentType, setPosPaymentType] = useState<'CARD' | 'CASH' | 'WALLET'>('CARD')
-  const [posReceiptModal, setPosReceiptModal] = useState<any>(null)
-  const [posSearchTerm, setPosSearchTerm] = useState<string>('')
-  const [isKitchenQueueOpen, setIsKitchenQueueOpen] = useState<boolean>(false)
+  const [posDiscountType, setPosDiscountType] = useState<ConcessionDiscount>('NONE')
+  const [cashTendered, setCashTendered] = useState(0)
+  // The wallet tender would debit the cashier, so the counter takes card or cash only
+  const [posPaymentType, setPosPaymentType] = useState<PosTender>('CARD')
+  const [posReceipt, setPosReceipt] = useState<PosReceipt | null>(null)
+  const [posSearchTerm, setPosSearchTerm] = useState('')
+  const [isKitchenQueueOpen, setIsKitchenQueueOpen] = useState(false)
 
-  useEffect(() => {
-    authService.getCurrentUser()
-      .then((u) => {
-        setCurrentUser(u)
-        if (u) {
-          if (rbacPolicyEngine.hasPermission(u, Permissions.MANAGE_FNB_MENU) || rbacPolicyEngine.hasPermission(u, Permissions.ADMIN_ACCESS)) {
-            setConcessionsViewMode('POS_COUNTER')
-          } else if (rbacPolicyEngine.hasPermission(u, Permissions.DISPATCH_FNB_ORDER)) {
-            setConcessionsViewMode('USHER_DISPATCH')
-          } else {
-            setConcessionsViewMode('PATRON')
-          }
-        }
-      })
-      .catch(() => setCurrentUser(null))
+  const cartLines = useMemo(() => Object.entries(cart).map(([id, quantity]) => ({ id, quantity })), [cart])
+  const cartItemCount = cartLines.reduce((sum, line) => sum + line.quantity, 0)
+  const isPos = effectiveViewMode === 'POS_COUNTER'
+  const discountType: ConcessionDiscount = isPos ? posDiscountType : 'NONE'
+  const { quote, error: quoteError, isQuoting, retry: retryQuote } = useConcessionsQuote(cartLines, discountType)
+  const posDestination = posCustomerType === 'WALK_UP' ? POS_PICKUP : deliverySeat.trim()
+  const changeDue = quote ? Math.max(0, cashTendered - quote.total) : 0
+  const isCashShort = posPaymentType === 'CASH' && quote !== null && cashTendered < quote.total
 
-    authService.getPersonas()
-      .then((p) => {
-        if (p && Array.isArray(p)) setPersonas(p)
-      })
-      .catch(() => {})
+  const orderRequest: PlaceConcessionOrderRequest = isPos
+    ? { items: cartLines, deliverySeat: posDestination, paymentMethod: posPaymentType, discountType }
+    : { items: cartLines, deliverySeat: deliverySeat.trim(), paymentMethod }
+  const checkoutKey = useCheckoutKey(JSON.stringify(orderRequest))
 
-    movieService.getAuditoriums()
-      .then((auds: any) => {
-        if (auds && Array.isArray(auds)) setCircuitAuditoriums(auds)
+  const showNotice = useCallback(
+    (msg: string, type: 'success' | 'error' | 'warning' | 'info' = 'success', title?: string) => {
+      setToast({
+        type,
+        title: title || (type === 'success' ? 'Done' : type === 'error' ? 'Something Went Wrong' : 'Notice'),
+        message: msg,
       })
-      .catch(() => {})
+    },
+    []
+  )
+
+  const fetchMenu = useCallback(async () => {
+    try {
+      setMenu(await concessionsService.getMenu())
+      setMenuError(null)
+    } catch (err) {
+      setMenuError(getErrorMessage(err, 'The menu could not be loaded'))
+    }
   }, [])
 
-  // SplitMoney Integration State
-  const [isSplitModalOpen, setIsSplitModalOpen] = useState(false)
-  const [splitExpenseData, setSplitExpenseData] = useState<any>(null)
-  const [isSettlingShare, setIsSettlingShare] = useState(false)
-
-  const handleOpenSplitModal = async (order: any) => {
+  const fetchOrders = useCallback(async () => {
     try {
-      const [currentUser, squadUsers] = await Promise.all([
-        authService.getCurrentUser().catch(() => null),
-        splitService.getUsers().catch(() => []),
-      ])
-      const matchedUser = squadUsers.find(
-        (u) =>
-          u.email?.toLowerCase() === currentUser?.email?.toLowerCase() ||
-          u.name?.toLowerCase() === currentUser?.name?.toLowerCase()
-      )
-      const payerId = matchedUser?.id || squadUsers[0]?.id || ''
-      const memberIds = squadUsers.length > 0 ? squadUsers.map((u) => u.id) : (payerId ? [payerId] : [])
-
-      const data = await splitService.createSplit({
-        name: `Gourmet F&B Order (${order.orderId} - Seat ${order.seat})`,
-        totalAmount: order.totalPrice,
-        paidByUserId: payerId,
-        memberUserIds: memberIds,
-        referenceType: 'CONCESSION_ORDER',
-        referenceId: order.orderId,
-      })
-      setSplitExpenseData(data)
-      setIsSplitModalOpen(true)
+      const orders = await concessionsService.getOrders(isStaff ? 'all' : undefined)
+      setAllOrders(orders)
+      setOrdersError(null)
+      const own = isStaff ? orders.find((o) => o.userId === userId) : orders[0]
+      setActiveOrderId((prev) => prev ?? own?.orderId ?? null)
     } catch (err) {
-      console.warn('Failed to split F&B bill via SplitMoney:', err)
+      setOrdersError(getErrorMessage(err, 'The orders could not be loaded'))
     }
-  }
-
-  const handleSettleShare = async (expenseId: string, debtorUserId: string, method: string) => {
-    setIsSettlingShare(true)
-    try {
-      await splitService.settleShare({
-        expenseId,
-        debtorUserId,
-        paymentMethod: method,
-      })
-      const list = await splitService.getExpenses().catch(() => [])
-      const updated = list.find((e: any) => e.id === expenseId)
-      if (updated) setSplitExpenseData(updated)
-      showNotice(
-        `🎉 Squad member settled their F&B share via ${method === 'WALLET' ? 'CineCash Wallet' : 'Stripe Card Gateway'}!`,
-        'success',
-        'Squad Share Settled'
-      )
-    } catch (err) {
-      console.warn('Failed to settle F&B share:', err)
-    } finally {
-      setIsSettlingShare(false)
-    }
-  }
-
-  const playKitchenChime = (kind: 'order' | 'plated' | 'delivered') => {
-    if (typeof window === 'undefined') return
-    try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
-      if (!AudioCtx) return
-      const ctx = new AudioCtx()
-      const osc = ctx.createOscillator()
-      const gain = ctx.createGain()
-      osc.connect(gain)
-      gain.connect(ctx.destination)
-      if (kind === 'order') {
-        osc.frequency.setValueAtTime(440, ctx.currentTime)
-        gain.gain.setValueAtTime(0.06, ctx.currentTime)
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15)
-        osc.start(ctx.currentTime)
-        osc.stop(ctx.currentTime + 0.15)
-      } else if (kind === 'plated') {
-        osc.frequency.setValueAtTime(523.25, ctx.currentTime)
-        osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.1)
-        gain.gain.setValueAtTime(0.08, ctx.currentTime)
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3)
-        osc.start(ctx.currentTime)
-        osc.stop(ctx.currentTime + 0.3)
-      } else if (kind === 'delivered') {
-        osc.frequency.setValueAtTime(523.25, ctx.currentTime)
-        osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.08)
-        osc.frequency.setValueAtTime(783.99, ctx.currentTime + 0.16)
-        osc.frequency.setValueAtTime(1046.5, ctx.currentTime + 0.24)
-        gain.gain.setValueAtTime(0.09, ctx.currentTime)
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45)
-        osc.start(ctx.currentTime)
-        osc.stop(ctx.currentTime + 0.45)
-      }
-    } catch {}
-  }
+  }, [isStaff, userId])
 
   useEffect(() => {
     fetchMenu()
-    fetchCombos(selectedGenre, partySize)
+  }, [fetchMenu])
+
+  useEffect(() => {
+    let isCurrent = true
+    concessionsService
+      .recommendCombos(selectedGenre, 2)
+      .then((list) => isCurrent && setCombos(list))
+      .catch(() => isCurrent && setCombos([]))
+    return () => {
+      isCurrent = false
+    }
+  }, [selectedGenre])
+
+  useEffect(() => {
+    setConcessionsViewMode(isManager ? 'POS_COUNTER' : hasDispatchPerm ? 'USHER_DISPATCH' : 'PATRON')
+  }, [isManager, hasDispatchPerm])
+
+  // Orders and their live updates belong to an account
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setAllOrders([])
+      setActiveOrderId(null)
+      return
+    }
     fetchOrders()
-    fetchTickets()
-    fetchWallet()
-
-    // SSE Stream for Real-Time Kitchen Order Updates
-    let eventSource: EventSource | null = null
-    try {
-      eventSource = new EventSource(`${API_BASE}/api/v1/concessions/orders/stream`)
-      eventSource.onopen = () => setLiveStreamConnected(true)
-      eventSource.addEventListener('order-update', (e) => {
-        try {
-          const updated = JSON.parse(e.data)
-          if (!updated) return
-          setAllOrders((prev) => {
-            const idx = prev.findIndex((o) => o.orderId === updated.orderId)
-            if (idx >= 0) {
-              const copy = [...prev]
-              copy[idx] = updated
-              return copy
-            }
-            return [updated, ...prev]
-          })
-
-          setActiveOrder((prev) => {
-            if (!prev || prev.orderId === updated.orderId) {
-              const status = updated.status === 'DELIVERED'
-                ? 'DELIVERED'
-                : updated.status === 'PLATED' || updated.status === 'READY'
-                ? 'READY'
-                : 'PREPARING'
-
-              if (status === 'READY') playKitchenChime('plated')
-              if (status === 'DELIVERED') playKitchenChime('delivered')
-
-              return {
-                orderId: updated.orderId,
-                total: updated.totalAmount || prev?.total || 18.5,
-                seat: updated.deliverySeat || prev?.seat || 'VIP Seat',
-                itemsCount: updated.items?.length || prev?.itemsCount || 1,
-                status,
-                estimatedMinutes: updated.estimatedMinutes ?? 0,
-              }
-            }
-            return prev
-          })
-        } catch {}
-      })
-      eventSource.onerror = () => setLiveStreamConnected(false)
-    } catch {
+    const source = openLiveStream(ORDER_EVENTS_PATH)
+    source.onopen = () => setLiveStreamConnected(true)
+    source.onerror = () => setLiveStreamConnected(false)
+    source.onresume = fetchOrders
+    source.addEventListener('order-update', (e: MessageEvent) => {
+      try {
+        const updated = JSON.parse(e.data) as ConcessionOrder
+        setAllOrders((prev) => upsertOrder(prev, updated))
+        const stage = orderStage(updated.status)
+        if (stage === 'READY') playKitchenChime('plated')
+        if (stage === 'DELIVERED') playKitchenChime('delivered')
+      } catch {
+        // Ignore a malformed event
+      }
+    })
+    return () => {
+      source.close()
       setLiveStreamConnected(false)
     }
+  }, [isAuthenticated, fetchOrders])
 
-    return () => {
-      if (eventSource) eventSource.close()
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setUserTickets([])
+      return
     }
-  }, [])
+    ticketService
+      .getTickets()
+      .then((tickets) => {
+        setUserTickets(tickets)
+        // The booking page links here with the seats it just sold
+        const linked = movieParam && tickets.find((t) => t.movieTitle.toLowerCase() === movieParam.toLowerCase())
+        const ticket = linked || tickets[0]
+        if (!ticket) return
+        setSelectedTicketId(ticket.ticketId)
+        if (!seatsParam && ticket.seats.length > 0) setDeliverySeat(seatDestination(ticket.auditorium, ticket.seats))
+      })
+      .catch((err) => showNotice(getErrorMessage(err, 'Your passes could not be loaded'), 'error'))
+  }, [isAuthenticated, movieParam, seatsParam, showNotice])
 
-  const fetchTickets = async () => {
-    try {
-      const raw = await ticketService.getTickets()
-      let list: UserTicket[] = Array.isArray(raw) ? (raw as any) : []
-
-      // Deduplicate tickets by movieTitle + auditorium + seats, preserving the latest pass
-      const seen = new Set<string>()
-      const uniqueList: UserTicket[] = []
-      for (let i = list.length - 1; i >= 0; i--) {
-        const t = list[i]
-        const key = `${t.movieTitle}-${t.auditorium}-${(t.seats || []).join(',')}`
-        if (!seen.has(key)) {
-          seen.add(key)
-          uniqueList.unshift(t)
-        }
-      }
-      list = uniqueList
-
-      // If query parameters provided (e.g. redirected from booking confirmation)
-      if (movieParam && seatsParam) {
-        const parsedSeats = seatsParam.split(',').map((s) => s.trim()).filter(Boolean)
-        const match = list.find((t) => t.movieTitle.toLowerCase() === movieParam.toLowerCase())
-        if (match) {
-          setSelectedTicketId(match.ticketId)
-        } else {
-          const synth: UserTicket = {
-            ticketId: `PASS-URL-${Date.now().toString().slice(-4)}`,
-            movieTitle: movieParam,
-            showTime: 'Current Screening',
-            format: 'IMAX 70mm',
-            auditorium: auditoriumParam || (circuitAuditoriums[0]?.name ?? ''),
-            seats: parsedSeats,
-            status: 'ISSUED',
-          }
-          list = [synth, ...list]
-          setSelectedTicketId(synth.ticketId)
-        }
-        const aud = auditoriumParam || match?.auditorium || (circuitAuditoriums[0]?.name ?? '')
-        if (parsedSeats.length === 1) {
-          setDeliverySeat(`${aud}, Seat ${parsedSeats[0]}`)
-        } else if (parsedSeats.length > 1) {
-          setDeliverySeat(`${aud}, Seats ${parsedSeats.join(', ')}`)
-        }
-      } else if (list.length > 0) {
-        const latest = list[list.length - 1]
-        setSelectedTicketId(latest.ticketId)
-        const aud = latest.auditorium || (circuitAuditoriums[0]?.name ?? '')
-        if (latest.seats && latest.seats.length > 0) {
-          if (latest.seats.length === 1) {
-            setDeliverySeat(`${aud}, Seat ${latest.seats[0]}`)
-          } else {
-            setDeliverySeat(`${aud}, Seats ${latest.seats.join(', ')}`)
-          }
-        }
-      }
-      setUserTickets(list)
-    } catch (err) {
-      console.warn('Failed to fetch user tickets:', err)
+  // Runs again after every purchase, because useAuth reloads the user then
+  useEffect(() => {
+    if (!currentUser) {
+      setWalletBalance(null)
+      return
     }
-  }
+    walletService
+      .getWalletSummary()
+      .then((w) => setWalletBalance(w.balance))
+      .catch(() => setWalletBalance(null))
+  }, [currentUser])
 
   const handleSelectTicket = (ticket: UserTicket) => {
     setSelectedTicketId(ticket.ticketId)
-    const aud = ticket.auditorium || (circuitAuditoriums[0]?.name ?? '')
-    if (ticket.seats && ticket.seats.length > 0) {
-      if (ticket.seats.length === 1) {
-        setDeliverySeat(`${aud}, Seat ${ticket.seats[0]}`)
-      } else {
-        setDeliverySeat(`${aud}, Seats ${ticket.seats.join(', ')}`)
-      }
-    }
-
-    // Auto-harmonize culinary genre to selected movie
-    const title = ticket.movieTitle.toLowerCase()
-    let g = 'Action'
-    if (title.includes('dune') || title.includes('interstellar') || title.includes('sci-fi') || title.includes('tron') || title.includes('matrix')) {
-      g = 'Sci-Fi'
-    } else if (title.includes('oppenheimer') || title.includes('drama') || title.includes('godfather')) {
-      g = 'Drama'
-    } else if (title.includes('horror') || title.includes('alien') || title.includes('conjuring') || title.includes('nosferatu')) {
-      g = 'Horror'
-    } else if (title.includes('gladiator') || title.includes('batman') || title.includes('wick') || title.includes('avengers')) {
-      g = 'Action'
-    } else if (title.includes('epic') || title.includes('lord of the rings')) {
-      g = 'Epic'
-    } else if (title.includes('romance') || title.includes('love')) {
-      g = 'Romance'
-    }
-    handleGenreChange(g)
+    if (ticket.seats.length > 0) setDeliverySeat(seatDestination(ticket.auditorium, ticket.seats))
+    setSelectedGenre(genreOf(ticket.movieTitle))
     showNotice(`Active pass switched to "${ticket.movieTitle}". F&B pairings recalculated.`)
   }
 
@@ -439,74 +392,13 @@ function ConcessionsContent() {
     showNotice(`Delivery destination set to: ${destination}`)
   }
 
-  const fetchWallet = async () => {
-    try {
-      const data = await walletService.getWalletSummary()
-      setWalletBalance(data.balance)
-    } catch {}
-  }
-
-  const fetchOrders = async () => {
-    try {
-      const data = await concessionsService.getOrders()
-      setAllOrders(data as any)
-      if (Array.isArray(data) && data.length > 0) {
-        const latest = data[0]
-        setActiveOrder({
-          orderId: latest.orderId,
-          total: latest.totalAmount,
-          seat: latest.deliverySeat,
-          itemsCount: latest.items?.length || 1,
-          status: latest.status === 'PREPARING' ? 'PREPARING' : 'READY',
-          estimatedMinutes: latest.estimatedMinutes || 6,
-        })
-      }
-    } catch (e) {
-      console.warn('Failed to fetch orders:', e)
-    }
-  }
-
-  const fetchMenu = async () => {
-    try {
-      const data = await concessionsService.getMenu()
-      setMenu(data as any)
-    } catch (e) {
-      console.warn('Failed to fetch menu:', e)
-    }
-  }
-
-  const fetchCombos = async (genre: string, size: number) => {
-    setIsLoadingCombos(true)
-    try {
-      const data = await concessionsService.recommendCombos(genre, size)
-      setCombos(data as any)
-    } catch (e) {
-      console.warn('Failed to fetch combos:', e)
-    } finally {
-      setIsLoadingCombos(false)
-    }
-  }
-
-  const handleGenreChange = (g: string) => {
-    setSelectedGenre(g)
-    fetchCombos(g, partySize)
-  }
-
   const addToCart = (item: ConcessionItem) => {
     setCart((prev) => ({ ...prev, [item.id]: (prev[item.id] || 0) + 1 }))
     showNotice(`Added ${item.name} to order`)
   }
 
   const decrementCart = (itemId: string) => {
-    setCart((prev) => {
-      const current = prev[itemId] || 0
-      if (current <= 1) {
-        const copy = { ...prev }
-        delete copy[itemId]
-        return copy
-      }
-      return { ...prev, [itemId]: current - 1 }
-    })
+    setCart(({ [itemId]: current = 0, ...rest }) => (current <= 1 ? rest : { ...rest, [itemId]: current - 1 }))
   }
 
   const addComboToCart = (combo: ConcessionCombo) => {
@@ -520,229 +412,92 @@ function ConcessionsContent() {
     showNotice(`Added ${combo.name} combo to order!`)
   }
 
-  const handleAdvanceStatus = async (targetStatus: string, specificOrderId?: string) => {
-    const targetId = specificOrderId || activeOrder?.orderId
-    if (!targetId || isAdvancingStatus) return
+  const handleAdvanceStatus = async (targetStatus: string, orderId: string) => {
+    if (isAdvancingStatus) return
     setIsAdvancingStatus(true)
     try {
-      const updated = await concessionsService.updateOrderStatus(targetId, targetStatus)
-      const st = updated.status === 'DELIVERED' ? 'DELIVERED' : (updated.status === 'PLATED' || updated.status === 'READY') ? 'READY' : 'PREPARING'
-      if (activeOrder && activeOrder.orderId === targetId) {
-        setActiveOrder((prev) => prev ? {
-          ...prev,
-          status: st,
-          estimatedMinutes: updated.estimatedMinutes,
-        } : null)
-      }
-      setAllOrders((prev) =>
-        prev.map((o) =>
-          o.orderId === targetId
-            ? { ...o, status: updated.status, estimatedMinutes: updated.estimatedMinutes }
-            : o
-        )
-      )
-      if (st === 'READY') playKitchenChime('plated')
-      if (st === 'DELIVERED') playKitchenChime('delivered')
-      showNotice(`Order #${targetId} status updated: ${updated.status}`)
-    } catch (e) {
-      console.warn('Failed to advance order status:', e)
+      const updated = await concessionsService.updateOrderStatus(orderId, targetStatus)
+      setAllOrders((prev) => upsertOrder(prev, updated))
+      showNotice(`Order #${orderId} status updated: ${updated.status}`)
+    } catch (err) {
+      showNotice(getErrorMessage(err, 'The order status could not be updated'), 'error')
     } finally {
       setIsAdvancingStatus(false)
     }
   }
 
   const handlePlaceOrder = async () => {
-    if (cartItemCount === 0 || isPlacingOrder) return
+    if (!quote || isPlacingOrder) return
+    if (!isAuthenticated) {
+      setIsCheckoutOpen(false)
+      setIsSignInPromptOpen(true)
+      return
+    }
+    if (!orderRequest.deliverySeat) {
+      showNotice('Enter where the order should be delivered.', 'warning')
+      return
+    }
+
     setIsPlacingOrder(true)
-
-    const orderItems = Object.entries(cart).map(([itemId, qty]) => {
-      const item = menu.find((i) => i.id === itemId)
-      return {
-        name: item?.name || itemId,
-        quantity: qty,
-        price: item?.price || 0,
-      }
-    })
-
     try {
-      if (paymentMethod === 'WALLET') {
-        const wTxn = await walletService.pay(
-          cartTotal,
-          `Gourmet Concessions (${cartItemCount} items to ${deliverySeat})`
-        )
-        if (wTxn) {
-          setWalletBalance(wTxn.balanceAfter)
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new Event('cinemind-auth-changed'))
-          }
-        }
-      }
-
-      const orderData = await concessionsService.placeOrder({
-        items: orderItems,
-        deliverySeat,
-        total: cartTotal,
-      })
-
-      setActiveOrder({
-        orderId: orderData.orderId,
-        total: cartTotal,
-        seat: deliverySeat,
-        itemsCount: cartItemCount,
-        status: 'PREPARING',
-        estimatedMinutes: 8,
-      })
-      playKitchenChime('order')
+      // One call charges and sends the order to the kitchen. The server sets the price.
+      const order = await concessionsService.placeOrder(orderRequest, checkoutKey.getKey())
+      checkoutKey.renew()
+      setAllOrders((prev) => upsertOrder(prev, order))
+      setActiveOrderId(order.orderId)
       setCart({})
       setIsCheckoutOpen(false)
-      showNotice(
-        paymentMethod === 'WALLET'
-          ? `Paid $${cartTotal.toFixed(2)} via CineCash Wallet! Dispatched to kitchen.`
-          : 'Gourmet concessions order dispatched to kitchen!',
-        'success',
-        'Order Confirmed'
-      )
-    } catch (err: unknown) {
-      console.error('Failed to place concessions order:', err)
-      const errorMsg = err instanceof Error ? err.message : 'Kitchen order submission failed'
-      showNotice(`${errorMsg}. Please verify your CineCash balance or payment method.`, 'error', 'Order Failed')
-    } finally {
-      setIsPlacingOrder(false)
-    }
-  }
-
-  const showNotice = (
-    msg: string,
-    type: 'success' | 'error' | 'warning' | 'info' = 'success',
-    title?: string
-  ) => {
-    setToast({
-      type,
-      title: title || (type === 'success' ? 'Order Dispatched' : type === 'error' ? 'Order Failed' : 'Notice'),
-      message: msg,
-    })
-  }
-
-  // Filtered menu with category & dietary tags
-  const filteredMenu = menu.filter((item) => {
-    const matchCat = selectedCategory === 'ALL' || item.category === selectedCategory
-    const tags = item.dietary || item.dietaryTags || []
-    const matchDietary = selectedDietary === 'ALL' || tags.some((t) => t.toLowerCase() === selectedDietary.toLowerCase())
-    return matchCat && matchDietary
-  })
-
-  // Cart Calculations
-  const cartItemCount = Object.values(cart).reduce((a, b) => a + b, 0)
-  const cartSubtotal = Object.entries(cart).reduce((sum, [itemId, qty]) => {
-    const item = menu.find((i) => i.id === itemId)
-    return sum + (item ? item.price * qty : 0)
-  }, 0)
-  const cartTax = Math.round(cartSubtotal * 0.08 * 100) / 100
-  const cartTotal = Math.round((cartSubtotal + cartTax) * 100) / 100
-
-  const activeTicket = userTickets.find((t) => t.ticketId === selectedTicketId) || (userTickets.length > 0 ? userTickets[0] : null)
-
-  const discountMultiplier = posDiscountType === 'STAFF_20' ? 0.8 : posDiscountType === 'VIP_COMP' ? 0 : 1.0
-  const effectivePosTotal = Math.round(cartTotal * discountMultiplier * 100) / 100
-  const effectiveChangeDue = Math.max(0, Math.round((cashTendered - effectivePosTotal) * 100) / 100)
-
-  const filteredPosMenu = menu.filter((item) => {
-    const matchCat = selectedCategory === 'ALL' || item.category === selectedCategory
-    const matchSearch =
-      !posSearchTerm.trim() ||
-      item.name.toLowerCase().includes(posSearchTerm.toLowerCase()) ||
-      (item.category || '').toLowerCase().includes(posSearchTerm.toLowerCase())
-    return matchCat && matchSearch
-  })
-
-  const handlePlacePosOrder = async () => {
-    if (cartItemCount === 0 || isPlacingOrder) return
-    setIsPlacingOrder(true)
-
-    const orderItems = Object.entries(cart).map(([itemId, qty]) => {
-      const item = menu.find((i) => i.id === itemId)
-      return {
-        name: item?.name || itemId,
-        quantity: qty,
-        price: item?.price || 0,
-      }
-    })
-
-    const targetDestination = posCustomerType === 'WALK_UP' ? 'Counter Pickup (Register #02)' : deliverySeat
-
-    try {
-      if (posPaymentType === 'WALLET') {
-        const wTxn = await walletService.pay(
-          effectivePosTotal,
-          `POS Concessions: ${posCustomerName} (${cartItemCount} items to ${targetDestination})`
-        )
-        if (wTxn) {
-          setWalletBalance(wTxn.balanceAfter)
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new Event('cinemind-auth-changed'))
-          }
-        }
-      }
-
-      const orderData = await concessionsService.placeOrder({
-        items: orderItems,
-        deliverySeat: `${targetDestination}${posDiscountType !== 'NONE' ? ` [${posDiscountType === 'STAFF_20' ? 'Staff -20%' : 'VIP Comp'}]` : ''}`,
-        total: effectivePosTotal,
-      })
-
-      const placedOrder = {
-        orderId: orderData.orderId,
-        total: effectivePosTotal,
-        subtotal: cartSubtotal,
-        tax: cartTax,
-        seat: targetDestination,
-        itemsCount: cartItemCount,
-        status: 'PREPARING' as const,
-        estimatedMinutes: 6,
-        customerName: posCustomerName,
-        paymentType: posPaymentType,
-        cashTendered: posPaymentType === 'CASH' ? cashTendered : undefined,
-        changeDue: posPaymentType === 'CASH' ? effectiveChangeDue : undefined,
-        discount: posDiscountType,
-        items: orderItems,
-        timestamp: new Date().toLocaleTimeString(),
-        register: 'Register #02 (Main Lobby)',
-        cashier: currentUser?.name || 'Staff Cashier',
-      }
-
-      setActiveOrder(placedOrder)
-      setPosReceiptModal(placedOrder)
       playKitchenChime('order')
-      setCart({})
-      setCashTendered(0)
+      notifyAuthChanged()
+      if (isPos) {
+        setPosReceipt({
+          order,
+          quote,
+          cashier: currentUser?.fullName || currentUser?.name || 'Staff',
+          paymentType: posPaymentType,
+          cashTendered,
+        })
+        setCashTendered(0)
+        setPosDiscountType('NONE')
+      }
+      showNotice(`Order ${order.orderId} for $${order.totalAmount.toFixed(2)} was sent to the kitchen.`, 'success', 'Order Confirmed')
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) setIsSignInPromptOpen(true)
+      if (err instanceof ApiError && err.status === 409) fetchMenu()
       showNotice(
-        `POS Order ${orderData.orderId} dispatched to Kitchen! ${posPaymentType === 'CASH' ? `Change Due: $${effectiveChangeDue.toFixed(2)}` : 'Payment Approved'}`,
-        'success',
-        'POS Transaction Approved'
+        getErrorMessage(err, 'The order could not be placed. You can safely try again.'),
+        'error',
+        'Order Failed'
       )
-    } catch (err: unknown) {
-      console.error('Failed to place POS concessions order:', err)
-      const errorMsg = err instanceof Error ? err.message : 'POS order submission failed'
-      showNotice(`${errorMsg}`, 'error', 'POS Transaction Failed')
     } finally {
       setIsPlacingOrder(false)
     }
   }
 
-  const hasDispatchPerm = rbacPolicyEngine.hasPermission(currentUser, Permissions.DISPATCH_FNB_ORDER)
-  const hasMenuPerm = rbacPolicyEngine.hasPermission(currentUser, Permissions.MANAGE_FNB_MENU)
-  const isManager = hasMenuPerm
-  const isStaff = hasDispatchPerm || hasMenuPerm
-  const effectiveViewMode = hasMenuPerm
-    ? concessionsViewMode
-    : hasDispatchPerm
-    ? (concessionsViewMode === 'POS_COUNTER' ? 'USHER_DISPATCH' : concessionsViewMode)
-    : 'PATRON'
+  const categories = ['ALL', ...Array.from(new Set(menu.map((i) => i.category)))]
+  const categoryLabel = (id: string) => (id === 'ALL' ? 'All Items' : id.replace(/_/g, ' '))
+  const inCategory = (item: ConcessionItem) => selectedCategory === 'ALL' || item.category === selectedCategory
+
+  const filteredMenu = menu.filter(
+    (item) =>
+      inCategory(item) &&
+      (selectedDietary === 'ALL' ||
+        (item.dietary ?? []).some((t) => t.toLowerCase() === selectedDietary.toLowerCase()))
+  )
+  const posTerm = posSearchTerm.trim().toLowerCase()
+  const filteredPosMenu = menu.filter(
+    (item) =>
+      inCategory(item) &&
+      (item.name.toLowerCase().includes(posTerm) || (item.category ?? '').toLowerCase().includes(posTerm))
+  )
 
   return (
     <div className="mx-auto max-w-6xl space-y-8 pb-16">
       {/* Toast Notification */}
       {toast && <Toast {...toast} onClose={() => setToast(null)} />}
+
+      {menuError && <AlertBanner type="error" title="Menu Unavailable" message={menuError} />}
+      {ordersError && <AlertBanner type="error" title="Orders Unavailable" message={ordersError} />}
 
       {/* Role / Mode Switcher Pill (Strictly for Staff: Managers & Ushers) */}
       {isStaff && (
@@ -821,14 +576,14 @@ function ConcessionsContent() {
                   </span>
                 </div>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Assigned Usher: <span className="font-semibold text-zinc-200">{currentUser?.name || 'Auditorium Usher'}</span> • Live KDS Kitchen Orders Ready for Seat Hand-Off
+                  Assigned Usher: <span className="font-semibold text-zinc-200">{currentUser?.fullName || currentUser?.name || 'Auditorium Usher'}</span> • Live KDS Kitchen Orders Ready for Seat Hand-Off
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2">
               <button
-                onClick={fetchOrders}
+                onClick={() => fetchOrders()}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200 border border-zinc-700 transition"
               >
                 <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
@@ -892,7 +647,7 @@ function ConcessionsContent() {
                   return (ord.deliverySeat || '').includes(usherAuditoriumFilter)
                 })
               .map((ord) => {
-                const isReady = ord.status === 'READY' || ord.status === 'PLATED'
+                const isReady = orderStage(ord.status) === 'READY'
                 const isDelivered = ord.status === 'DELIVERED'
                 return (
                   <div
@@ -924,9 +679,6 @@ function ConcessionsContent() {
                             {isDelivered ? '✓ DELIVERED' : isReady ? 'HOT & READY FOR RUNNER' : 'CHEF PREPPING'}
                           </span>
                         </div>
-                        <p className="text-xs text-zinc-300 font-semibold mt-1">
-                          Patron: <strong className="text-white">{ord.customerName || 'Cinema Patron'}</strong>
-                        </p>
                       </div>
 
                       <div className="text-right">
@@ -945,7 +697,7 @@ function ConcessionsContent() {
                         Items On Runner Tray:
                       </div>
                       <div className="space-y-1 text-xs">
-                        {(ord.items || []).map((it: any, idx: number) => (
+                        {(ord.items || []).map((it, idx) => (
                           <div key={idx} className="flex items-center justify-between py-0.5 text-zinc-300">
                             <span className="flex items-center gap-2">
                               <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
@@ -963,8 +715,8 @@ function ConcessionsContent() {
                         {isDelivered
                           ? 'Hand-off complete'
                           : isReady
-                          ? 'Plated ~2m ago (Warm target)'
-                          : `In prep (~${ord.estimatedMinutes || 5}m)`}
+                          ? 'Plated, waiting for hand-off'
+                          : `In prep (~${ord.estimatedMinutes}m)`}
                       </span>
 
                       {!isDelivered ? (
@@ -1002,13 +754,13 @@ function ConcessionsContent() {
               </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <h2 className="text-base font-bold text-white">Box Office Concession POS — Register #02</h2>
+                  <h2 className="text-base font-bold text-white">Box Office Concession POS</h2>
                   <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 px-2 py-0.5 rounded font-mono">
-                    ONLINE & KDS SYNCED
+                    {liveStreamConnected ? 'KDS LIVE' : 'KDS OFFLINE'}
                   </span>
                 </div>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Operator: <span className="font-semibold text-zinc-200">{currentUser?.name || 'Staff Cashier'}</span> ({currentUser?.roleDisplayName || currentUser?.role || 'Staff'}) • Station: Main Lobby Bar
+                  Operator: <span className="font-semibold text-zinc-200">{currentUser?.fullName || currentUser?.name || 'Staff Cashier'}</span> ({currentUser?.roleDisplayName || currentUser?.role || 'Staff'})
                 </p>
               </div>
             </div>
@@ -1068,7 +820,7 @@ function ConcessionsContent() {
                       Dest: <strong className="text-zinc-200">{ord.deliverySeat}</strong>
                     </div>
                     <div className="text-[10px] text-zinc-500">
-                      Total: ${(ord.totalAmount || ord.total || 0).toFixed(2)}
+                      Total: ${ord.totalAmount.toFixed(2)}
                     </div>
                     {ord.status === 'PREPARING' && (
                       <button
@@ -1106,11 +858,13 @@ function ConcessionsContent() {
                     type="text"
                     value={posSearchTerm}
                     onChange={(e) => setPosSearchTerm(e.target.value)}
+                    aria-label="Search the menu"
                     placeholder="Search snacks, drinks, combos..."
                     className="w-full pl-9 pr-3 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-purple-500"
                   />
                   {posSearchTerm && (
                     <button
+                      aria-label="Clear search"
                       onClick={() => setPosSearchTerm('')}
                       className="absolute right-2.5 top-2.5 text-zinc-500 hover:text-white"
                     >
@@ -1120,17 +874,17 @@ function ConcessionsContent() {
                 </div>
 
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                  {FNB_CATEGORIES.map((catConfig) => (
+                  {categories.map((cat) => (
                     <button
-                      key={catConfig.id}
-                      onClick={() => setSelectedCategory(catConfig.id)}
+                      key={cat}
+                      onClick={() => setSelectedCategory(cat)}
                       className={`px-3 py-1.5 rounded-xl text-xs font-semibold shrink-0 transition ${
-                        selectedCategory === catConfig.id
+                        selectedCategory === cat
                           ? 'bg-purple-600 text-white shadow-sm shadow-purple-600/40 font-bold'
                           : 'bg-zinc-900 text-zinc-400 hover:text-white border border-zinc-800'
                       }`}
                     >
-                      {catConfig.label}
+                      {categoryLabel(cat)}
                     </button>
                   ))}
                 </div>
@@ -1143,8 +897,9 @@ function ConcessionsContent() {
                   return (
                     <button
                       key={item.id}
+                      disabled={item.inStock === false}
                       onClick={() => addToCart(item)}
-                      className="relative p-3.5 rounded-2xl bg-zinc-900/90 hover:bg-zinc-800/90 border border-zinc-800 hover:border-purple-500/50 transition-all text-left flex flex-col justify-between h-32 active:scale-95 group shadow-sm"
+                      className="disabled:opacity-40 relative p-3.5 rounded-2xl bg-zinc-900/90 hover:bg-zinc-800/90 border border-zinc-800 hover:border-purple-500/50 transition-all text-left flex flex-col justify-between h-32 active:scale-95 group shadow-sm"
                     >
                       {qty > 0 && (
                         <span className="absolute -top-1.5 -right-1.5 h-5 w-5 rounded-full bg-purple-600 text-white text-[11px] font-bold flex items-center justify-center shadow-md">
@@ -1195,8 +950,6 @@ function ConcessionsContent() {
                       type="button"
                       onClick={() => {
                         setPosCustomerType('WALK_UP')
-                        setPosCustomerName('Walk-up Guest')
-                        setDeliverySeat('Counter Pickup (Register #02)')
                       }}
                       className={`py-1 rounded-lg font-semibold transition ${
                         posCustomerType === 'WALK_UP'
@@ -1210,11 +963,7 @@ function ConcessionsContent() {
                       type="button"
                       onClick={() => {
                         setPosCustomerType('PATRON_SEAT')
-                        if (personas.length > 0) {
-                          setPosCustomerName(personas[0].fullName)
-                          const audName = circuitAuditoriums[0]?.name || (userTickets[0]?.auditorium ?? '')
-                          setDeliverySeat(personas[0].defaultSeat || `${audName}, Seat C3`)
-                        }
+                        setDeliverySeat('')
                       }}
                       className={`py-1 rounded-lg font-semibold transition ${
                         posCustomerType === 'PATRON_SEAT'
@@ -1229,39 +978,15 @@ function ConcessionsContent() {
                   {/* If in-seat selected: Patron selector chips */}
                   {posCustomerType === 'PATRON_SEAT' && (
                     <div className="space-y-2 p-2.5 rounded-xl bg-zinc-900/60 border border-zinc-800">
-                      <div className="text-[10px] font-bold text-zinc-400 uppercase">
-                        Select Cinema Patron / Seat:
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {personas.map((p) => {
-                          const isMatch = posCustomerName === p.fullName
-                          return (
-                            <button
-                              key={p.userId}
-                              type="button"
-                              onClick={() => {
-                                setPosCustomerName(p.fullName)
-                                const patronAud = circuitAuditoriums.length > 0
-                                  ? circuitAuditoriums[personas.indexOf(p) % circuitAuditoriums.length].name
-                                  : (userTickets[0]?.auditorium ?? '')
-                                setDeliverySeat(p.defaultSeat || `${patronAud}, Seat C${(personas.indexOf(p) % 6) + 1}`)
-                              }}
-                              className={`text-[10px] px-2 py-0.5 rounded border transition ${
-                                isMatch
-                                  ? 'bg-purple-500/20 text-purple-300 border-purple-500/50 font-bold'
-                                  : 'bg-zinc-800 text-zinc-400 border-zinc-700 hover:text-white'
-                              }`}
-                            >
-                              {p.fullName}
-                            </button>
-                          )
-                        })}
-                      </div>
+                      <label htmlFor="pos-destination" className="text-[10px] font-bold text-zinc-400 uppercase">
+                        Auditorium and Seat:
+                      </label>
                       <input
+                        id="pos-destination"
                         type="text"
                         value={deliverySeat}
                         onChange={(e) => setDeliverySeat(e.target.value)}
-                        placeholder={`Destination (${circuitAuditoriums[0]?.name || 'Auditorium'}, Seat C3)`}
+                        placeholder="e.g. Auditorium 1, Seat C3"
                         className="w-full text-xs px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-white focus:outline-none focus:border-purple-500"
                       />
                     </div>
@@ -1286,6 +1011,7 @@ function ConcessionsContent() {
                           </div>
                           <div className="flex items-center gap-1.5">
                             <button
+                              aria-label={`Remove one ${item.name}`}
                               onClick={() => decrementCart(itemId)}
                               className="h-5 w-5 rounded bg-zinc-800 text-zinc-400 hover:text-white flex items-center justify-center"
                             >
@@ -1293,6 +1019,7 @@ function ConcessionsContent() {
                             </button>
                             <span className="font-mono font-bold text-white text-xs w-4 text-center">{qty}</span>
                             <button
+                              aria-label={`Add one ${item.name}`}
                               onClick={() => addToCart(item)}
                               className="h-5 w-5 rounded bg-zinc-800 text-purple-400 hover:text-white flex items-center justify-center"
                             >
@@ -1321,7 +1048,7 @@ function ConcessionsContent() {
                           : 'bg-zinc-900 text-zinc-500 border-zinc-800'
                       }`}
                     >
-                      None (0%)
+                      None
                     </button>
                     <button
                       type="button"
@@ -1351,7 +1078,7 @@ function ConcessionsContent() {
                 {/* Tender & Payment Selection */}
                 <div className="border-t border-zinc-800/80 pt-3 space-y-2">
                   <div className="text-[10px] font-bold text-zinc-400 uppercase">Payment Tender:</div>
-                  <div className="grid grid-cols-3 gap-1 text-xs">
+                  <div className="grid grid-cols-2 gap-1 text-xs">
                     <button
                       type="button"
                       onClick={() => setPosPaymentType('CARD')}
@@ -1368,7 +1095,7 @@ function ConcessionsContent() {
                       type="button"
                       onClick={() => {
                         setPosPaymentType('CASH')
-                        setCashTendered(Math.ceil(effectivePosTotal))
+                        setCashTendered(quote ? Math.ceil(quote.total) : 0)
                       }}
                       className={`py-1.5 rounded-lg font-semibold flex items-center justify-center gap-1 border transition ${
                         posPaymentType === 'CASH'
@@ -1378,18 +1105,6 @@ function ConcessionsContent() {
                     >
                       <DollarSign className="h-3 w-3" />
                       <span>Cash</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPosPaymentType('WALLET')}
-                      className={`py-1.5 rounded-lg font-semibold flex items-center justify-center gap-1 border transition ${
-                        posPaymentType === 'WALLET'
-                          ? 'bg-amber-500 text-black border-amber-400 font-bold'
-                          : 'bg-zinc-900 text-zinc-400 border-zinc-800'
-                      }`}
-                    >
-                      <Wallet className="h-3 w-3" />
-                      <span>Wallet</span>
                     </button>
                   </div>
 
@@ -1416,6 +1131,7 @@ function ConcessionsContent() {
                         <input
                           type="number"
                           step="0.01"
+                          aria-label="Cash received"
                           value={cashTendered || ''}
                           onChange={(e) => setCashTendered(parseFloat(e.target.value) || 0)}
                           className="w-24 px-2 py-1 rounded bg-zinc-950 border border-zinc-700 text-white font-mono text-right font-bold text-xs"
@@ -1424,7 +1140,7 @@ function ConcessionsContent() {
                       <div className="flex items-center justify-between pt-1 border-t border-zinc-800 font-bold text-sm">
                         <span className="text-zinc-300">Change Due:</span>
                         <span className="text-emerald-400 font-mono">
-                          ${effectiveChangeDue.toFixed(2)}
+                          {isCashShort ? 'Not enough cash' : `$${changeDue.toFixed(2)}`}
                         </span>
                       </div>
                     </div>
@@ -1433,35 +1149,24 @@ function ConcessionsContent() {
 
                 {/* Subtotal, Tax & Final Price */}
                 <div className="border-t border-zinc-800/80 pt-3 space-y-1 text-xs">
-                  <div className="flex justify-between text-zinc-400">
-                    <span>Subtotal</span>
-                    <span className="text-white">${cartSubtotal.toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between text-zinc-400">
-                    <span>Tax (8%)</span>
-                    <span className="text-white">${cartTax.toFixed(2)}</span>
-                  </div>
-                  {posDiscountType !== 'NONE' && (
-                    <div className="flex justify-between text-amber-400">
-                      <span>Discount ({posDiscountType === 'STAFF_20' ? '-20%' : '100% Comp'})</span>
-                      <span>-${(cartTotal - effectivePosTotal).toFixed(2)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between text-base font-bold text-white pt-2 border-t border-zinc-800">
-                    <span>Amount Due</span>
-                    <span className="text-emerald-400 font-mono">${effectivePosTotal.toFixed(2)}</span>
-                  </div>
+                  <QuoteLines
+                    quote={quote}
+                    isQuoting={isQuoting}
+                    error={quoteError}
+                    onRetry={retryQuote}
+                    totalLabel="Amount Due"
+                  />
                 </div>
 
                 {/* Tender Action Button */}
                 <button
-                  onClick={handlePlacePosOrder}
-                  disabled={cartItemCount === 0 || isPlacingOrder}
+                  onClick={handlePlaceOrder}
+                  disabled={!quote || isPlacingOrder || isCashShort}
                   className="w-full py-3 rounded-xl bg-gradient-to-r from-purple-600 hover:from-purple-500 to-indigo-600 hover:to-indigo-500 text-white font-bold text-xs shadow-lg shadow-purple-600/30 transition active:scale-95 disabled:opacity-50"
                 >
                   {isPlacingOrder
                     ? 'Transmitting to Kitchen...'
-                    : `⚡ Tender & Send to Kitchen ($${effectivePosTotal.toFixed(2)})`}
+                    : `⚡ Tender & Send to Kitchen${quote ? ` ($${quote.total.toFixed(2)})` : ''}`}
                 </button>
               </div>
             </div>
@@ -1489,7 +1194,7 @@ function ConcessionsContent() {
                 Personalized culinary pairings for <strong className="text-white">{movieParam}</strong> {seatsParam ? `(Seat ${seatsParam})` : ''}.
               </span>
             ) : (
-              'Machine learning culinary recommendations matching snack flavor profiles, aromas, and beverages to movie genres.'
+              'Recommendations matching snacks and beverages to movie genres.'
             )}
           </p>
         </div>
@@ -1508,7 +1213,7 @@ function ConcessionsContent() {
             )}
           </div>
           <div className="text-left text-xs">
-            <p className="font-semibold text-white">Your Tray (${cartTotal.toFixed(2)})</p>
+            <p className="font-semibold text-white">Your Tray{quote && ` ($${quote.total.toFixed(2)})`}</p>
             <p className="text-[10px] text-[#666]">{cartItemCount} gourmet items</p>
           </div>
         </button>
@@ -1535,38 +1240,36 @@ function ConcessionsContent() {
                         liveStreamConnected ? 'bg-emerald-400 animate-ping' : 'bg-zinc-500'
                       }`}
                     />
-                    {liveStreamConnected ? 'SSE Kitchen Stream' : 'Live Sync'}
+                    {liveStreamConnected ? 'Live Kitchen Updates' : 'Offline'}
                   </span>
                 </div>
-                <p className="text-xs text-zinc-400 font-mono">Seat: {activeOrder.seat}</p>
+                <p className="text-xs text-zinc-400 font-mono">Destination: {activeOrder.deliverySeat}</p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="text-xs text-amber-300 font-mono bg-amber-950/40 px-2.5 py-1 rounded-lg border border-amber-500/20">
-                {activeOrder.status === 'DELIVERED'
+                {orderStage(activeOrder.status) === 'DELIVERED'
                   ? 'DELIVERED'
-                  : activeOrder.status === 'READY'
+                  : orderStage(activeOrder.status) === 'READY'
                   ? 'READY FOR DELIVERY (~1 MIN)'
                   : `PREP IN PROGRESS (~${activeOrder.estimatedMinutes} MIN)`}
               </span>
 
               {/* Expediter Stage Fast-Forward Controls (Restricted to DISPATCH_FNB_ORDER Permission) */}
-              {rbacPolicyEngine.hasPermission(currentUser, Permissions.DISPATCH_FNB_ORDER) && activeOrder.status === 'PREPARING' && (
+              {isStaff && orderStage(activeOrder.status) === 'PREPARING' && (
                 <button
                   onClick={() => handleAdvanceStatus('PLATED', activeOrder.orderId)}
                   disabled={isAdvancingStatus}
                   className="flex items-center gap-1 rounded-xl bg-amber-500/20 border border-amber-500/40 px-2.5 py-1 text-xs font-semibold text-amber-300 hover:bg-amber-500/30 transition"
-                  title="Simulate kitchen chef finishing prep"
                 >
                   <Sparkles className="h-3 w-3" /> Mark Plated
                 </button>
               )}
-              {rbacPolicyEngine.hasPermission(currentUser, Permissions.DISPATCH_FNB_ORDER) && activeOrder.status === 'READY' && (
+              {isStaff && orderStage(activeOrder.status) === 'READY' && (
                 <button
                   onClick={() => handleAdvanceStatus('DELIVERED', activeOrder.orderId)}
                   disabled={isAdvancingStatus}
                   className="flex items-center gap-1 rounded-xl bg-emerald-500/20 border border-emerald-500/40 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/30 transition"
-                  title="Simulate in-seat usher delivery"
                 >
                   <Truck className="h-3 w-3" /> Mark Delivered
                 </button>
@@ -1590,7 +1293,7 @@ function ConcessionsContent() {
               {splitBillsEnabled && (
                 <button
                   type="button"
-                  onClick={() => handleOpenSplitModal(activeOrder)}
+                  onClick={() => setIsSplitModalOpen(true)}
                   className="flex items-center gap-1.5 rounded-xl bg-indigo-600/30 border border-indigo-500/40 px-3 py-1 text-xs font-semibold text-indigo-300 hover:bg-indigo-600/40 transition active:scale-95"
                 >
                   <Users className="h-3.5 w-3.5 text-indigo-400" /> Split F&B Bill (SplitMoney)
@@ -1615,19 +1318,19 @@ function ConcessionsContent() {
             <div className="flex items-center gap-2.5">
               <div
                 className={`h-8 w-8 rounded-full flex items-center justify-center font-bold ${
-                  activeOrder.status === 'READY' || activeOrder.status === 'DELIVERED'
+                  orderStage(activeOrder.status) === 'READY' || orderStage(activeOrder.status) === 'DELIVERED'
                     ? 'bg-emerald-500/20 text-emerald-400'
                     : 'bg-amber-500/20 text-amber-400 animate-pulse'
                 }`}
               >
-                {activeOrder.status === 'READY' || activeOrder.status === 'DELIVERED' ? '✓' : '2'}
+                {orderStage(activeOrder.status) === 'READY' || orderStage(activeOrder.status) === 'DELIVERED' ? '✓' : '2'}
               </div>
               <div>
                 <p
                   className={`font-bold ${
-                    activeOrder.status === 'PREPARING'
+                    orderStage(activeOrder.status) === 'PREPARING'
                       ? 'text-amber-300'
-                      : activeOrder.status === 'READY' || activeOrder.status === 'DELIVERED'
+                      : orderStage(activeOrder.status) === 'READY' || orderStage(activeOrder.status) === 'DELIVERED'
                       ? 'text-emerald-400'
                       : 'text-zinc-400'
                   }`}
@@ -1635,7 +1338,7 @@ function ConcessionsContent() {
                   Artisanal Batch Prep
                 </p>
                 <p className="text-zinc-500 text-[10px]">
-                  {activeOrder.status === 'PREPARING'
+                  {orderStage(activeOrder.status) === 'PREPARING'
                     ? 'Truffle infusion & beverage tapping'
                     : 'Plated & thermal wrapped'}
                 </p>
@@ -1646,21 +1349,21 @@ function ConcessionsContent() {
             <div className="flex items-center gap-2.5">
               <div
                 className={`h-8 w-8 rounded-full flex items-center justify-center font-bold ${
-                  activeOrder.status === 'DELIVERED'
+                  orderStage(activeOrder.status) === 'DELIVERED'
                     ? 'bg-emerald-500/20 text-emerald-400'
-                    : activeOrder.status === 'READY'
+                    : orderStage(activeOrder.status) === 'READY'
                     ? 'bg-amber-500/20 text-amber-300 animate-bounce'
                     : 'bg-zinc-800 text-zinc-500'
                 }`}
               >
-                {activeOrder.status === 'DELIVERED' ? '✓' : <Truck className="h-4 w-4" />}
+                {orderStage(activeOrder.status) === 'DELIVERED' ? '✓' : <Truck className="h-4 w-4" />}
               </div>
               <div>
                 <p
                   className={`font-bold ${
-                    activeOrder.status === 'DELIVERED'
+                    orderStage(activeOrder.status) === 'DELIVERED'
                       ? 'text-emerald-400'
-                      : activeOrder.status === 'READY'
+                      : orderStage(activeOrder.status) === 'READY'
                       ? 'text-amber-300'
                       : 'text-zinc-400'
                   }`}
@@ -1668,10 +1371,10 @@ function ConcessionsContent() {
                   In-Theater Delivery
                 </p>
                 <p className="text-zinc-500 text-[10px]">
-                  {activeOrder.status === 'DELIVERED'
-                    ? `Hand-delivered to ${activeOrder.seat}!`
-                    : activeOrder.status === 'READY'
-                    ? `Usher en route to ${activeOrder.seat}`
+                  {orderStage(activeOrder.status) === 'DELIVERED'
+                    ? `Hand-delivered to ${activeOrder.deliverySeat}!`
+                    : orderStage(activeOrder.status) === 'READY'
+                    ? `Usher en route to ${activeOrder.deliverySeat}`
                     : `Dispatches when plated`}
                 </p>
               </div>
@@ -1711,6 +1414,7 @@ function ConcessionsContent() {
               <span className="text-[11px] font-medium text-zinc-400 shrink-0">Switch Pass:</span>
               <div className="relative">
                 <select
+                  aria-label="Switch pass"
                   value={activeTicket?.ticketId || ''}
                   onChange={(e) => {
                     const found = userTickets.find((t) => t.ticketId === e.target.value)
@@ -1720,7 +1424,7 @@ function ConcessionsContent() {
                 >
                   {userTickets.map((t) => (
                     <option key={t.ticketId} value={t.ticketId} className="bg-zinc-900 text-zinc-200">
-                      {t.movieTitle} — {t.auditorium || 'Auditorium'} ({t.seats?.join(', ') || 'VIP'})
+                      {t.movieTitle} — {t.auditorium} ({t.seats.join(', ')})
                     </option>
                   ))}
                 </select>
@@ -1746,16 +1450,16 @@ function ConcessionsContent() {
                   </span>
                 )}
                 <span className="rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-300 border border-zinc-700">
-                  {activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}
+                  {activeTicket.auditorium}
                 </span>
                 <span className="text-xs text-zinc-400">
-                  • {activeTicket.showTime || '7:30 PM'}
+                  • {activeTicket.showTime}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
                 <span>Reserved Seats:</span>
                 <span className="font-mono font-semibold text-amber-300">
-                  {activeTicket.seats && activeTicket.seats.length > 0 ? activeTicket.seats.join(', ') : 'VIP Reserved'}
+                  {activeTicket.seats.join(', ')}
                 </span>
                 <span className="text-zinc-600">|</span>
                 <span>Current Destination:</span>
@@ -1774,12 +1478,12 @@ function ConcessionsContent() {
                     type="button"
                     onClick={() =>
                       handleSelectSeatDestination(
-                        `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seats ${activeTicket.seats.join(', ')}`
+                        seatDestination(activeTicket.auditorium, activeTicket.seats)
                       )
                     }
                     className={`rounded-lg px-2.5 py-1 text-xs font-semibold border transition ${
                       deliverySeat ===
-                      `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seats ${activeTicket.seats.join(', ')}`
+                      seatDestination(activeTicket.auditorium, activeTicket.seats)
                         ? 'bg-amber-500 text-black border-amber-400 font-bold shadow-sm shadow-amber-500/30'
                         : 'bg-zinc-800/80 text-zinc-300 border-zinc-700/80 hover:bg-zinc-700 hover:text-white'
                     }`}
@@ -1790,7 +1494,7 @@ function ConcessionsContent() {
 
                 {inSeatDeliveryEnabled && activeTicket.seats &&
                   activeTicket.seats.map((seat) => {
-                    const fullTarget = `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seat ${seat}`
+                    const fullTarget = seatDestination(activeTicket.auditorium, [seat])
                     const isSelected = deliverySeat === fullTarget
                     return (
                       <button
@@ -1810,9 +1514,9 @@ function ConcessionsContent() {
 
                 <button
                   type="button"
-                  onClick={() => handleSelectSeatDestination('Express VIP Pickup Counter')}
+                  onClick={() => handleSelectSeatDestination(PICKUP_COUNTER)}
                   className={`rounded-lg px-2.5 py-1 text-xs font-semibold border transition ${
-                    deliverySeat === 'Express VIP Pickup Counter'
+                    deliverySeat === PICKUP_COUNTER
                       ? 'bg-amber-500 text-black border-amber-400 font-bold shadow-sm shadow-amber-500/30'
                       : 'bg-zinc-800/80 text-zinc-300 border-zinc-700/80 hover:bg-zinc-700 hover:text-white'
                   }`}
@@ -1824,7 +1528,7 @@ function ConcessionsContent() {
           </div>
         ) : (
           <div className="mt-4 flex items-center justify-between text-xs text-zinc-400 p-3 rounded-xl bg-zinc-900 border border-zinc-800">
-            <span>No active tickets found in session. Destination defaults to Express VIP Counter.</span>
+            <span>You have no active tickets. Your order will wait at the pickup counter.</span>
             <Link href="/booking" className="text-amber-400 hover:underline font-semibold">
               Book Tickets First &rarr;
             </Link>
@@ -1845,7 +1549,7 @@ function ConcessionsContent() {
             {GENRES.map((g) => (
               <button
                 key={g}
-                onClick={() => handleGenreChange(g)}
+                onClick={() => setSelectedGenre(g)}
                 className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
                   selectedGenre === g
                     ? 'bg-amber-500 text-black shadow-lg shadow-amber-500/20 font-bold'
@@ -1865,9 +1569,11 @@ function ConcessionsContent() {
               <div className="flex items-center gap-2">
                 <Zap className="h-4 w-4 text-amber-400" />
                 <h4 className="text-sm font-bold text-white">{combos[0].name}</h4>
-                <span className="rounded bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold text-emerald-400">
-                  Save ${combos[0].savings.toFixed(2)}
-                </span>
+                {combos[0].savings > 0 && (
+                  <span className="rounded bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold text-emerald-400">
+                    Save ${combos[0].savings.toFixed(2)}
+                  </span>
+                )}
               </div>
               <button
                 onClick={() => addComboToCart(combos[0])}
@@ -1886,7 +1592,7 @@ function ConcessionsContent() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-bold text-white">Theatrical Menu</h3>
           <div className="flex flex-wrap gap-1.5">
-            {['ALL', 'POPCORN', 'BEVERAGES', 'SNACKS', 'HOT_FOOD', 'DESSERTS'].map((cat) => (
+            {categories.map((cat) => (
               <button
                 key={cat}
                 onClick={() => setSelectedCategory(cat)}
@@ -1896,7 +1602,7 @@ function ConcessionsContent() {
                     : 'text-zinc-500 hover:text-zinc-300'
                 }`}
               >
-                {cat.replace('_', ' ')}
+                {categoryLabel(cat)}
               </button>
             ))}
           </div>
@@ -1925,7 +1631,7 @@ function ConcessionsContent() {
       {/* Menu Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
         {filteredMenu.map((item) => {
-          const dietaryList = item.dietary || item.dietaryTags || []
+          const dietaryList = item.dietary ?? []
           const pairingsList = item.genrePairings || []
           const isAvailable = item.inStock !== false
 
@@ -1953,7 +1659,7 @@ function ConcessionsContent() {
                     </div>
                   </div>
                   <span className="text-xs font-bold text-emerald-400 font-mono bg-zinc-950 px-2.5 py-1 rounded-lg border border-zinc-800">
-                    {walletService.formatCurrency(item.price)}
+                    {formatCurrency(item.price)}
                   </span>
                 </div>
 
@@ -1983,6 +1689,7 @@ function ConcessionsContent() {
                 ) : cart[item.id] ? (
                   <div className="flex items-center gap-2 bg-zinc-950 px-2 py-1 rounded-xl border border-zinc-800">
                     <button
+                      aria-label={`Remove one ${item.name}`}
                       onClick={() => decrementCart(item.id)}
                       className="p-1 text-zinc-400 hover:text-white"
                     >
@@ -1990,6 +1697,7 @@ function ConcessionsContent() {
                     </button>
                     <span className="text-xs font-bold text-white">{cart[item.id]}</span>
                     <button
+                      aria-label={`Add one ${item.name}`}
                       onClick={() => addToCart(item)}
                       className="p-1 text-amber-400 hover:text-white"
                     >
@@ -2012,9 +1720,14 @@ function ConcessionsContent() {
 
       {/* Checkout Drawer / Modal */}
       {isCheckoutOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-          <div className="relative w-full max-w-md rounded-3xl bg-zinc-900 border border-zinc-800 p-6 shadow-2xl space-y-6">
+        <Modal
+          label="Your concessions order"
+          onClose={() => setIsCheckoutOpen(false)}
+          overlayClassName="bg-black/80 backdrop-blur-md"
+          className="relative w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-zinc-900 border border-zinc-800 p-6 shadow-2xl space-y-6"
+        >
             <button
+              aria-label="Close"
               onClick={() => setIsCheckoutOpen(false)}
               className="absolute top-4 right-4 rounded-full p-1 text-zinc-400 hover:bg-zinc-800"
             >
@@ -2041,6 +1754,7 @@ function ConcessionsContent() {
                         </div>
                         <div className="flex items-center gap-2">
                           <button
+                            aria-label={`Remove one ${item.name}`}
                             onClick={() => decrementCart(itemId)}
                             className="p-1 text-zinc-400 hover:text-white bg-zinc-800 rounded"
                           >
@@ -2048,6 +1762,7 @@ function ConcessionsContent() {
                           </button>
                           <span className="font-bold text-white w-4 text-center">{qty}</span>
                           <button
+                            aria-label={`Add one ${item.name}`}
                             onClick={() => addToCart(item)}
                             className="p-1 text-amber-400 hover:text-white bg-zinc-800 rounded"
                           >
@@ -2065,26 +1780,26 @@ function ConcessionsContent() {
                 {/* Delivery Seat Selector */}
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3.5 space-y-2">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-zinc-300 block">
+                    <label htmlFor="delivery-seat" className="text-xs font-semibold text-zinc-300 block">
                       Theater Seat Delivery Destination:
                     </label>
                     <span className="text-[10px] text-amber-400 font-mono">In-Seat Service</span>
                   </div>
 
                   {/* Quick Seat Chips from active pass */}
-                  {activeTicket && activeTicket.seats && activeTicket.seats.length > 0 && (
+                  {activeTicket && activeTicket.seats.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pb-1">
                       {activeTicket.seats.length > 1 && (
                         <button
                           type="button"
                           onClick={() =>
                             setDeliverySeat(
-                              `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seats ${activeTicket.seats.join(', ')}`
+                              seatDestination(activeTicket.auditorium, activeTicket.seats)
                             )
                           }
                           className={`text-[10px] px-2 py-0.5 rounded border transition ${
                             deliverySeat ===
-                            `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seats ${activeTicket.seats.join(', ')}`
+                            seatDestination(activeTicket.auditorium, activeTicket.seats)
                               ? 'bg-amber-500 text-black border-amber-400 font-bold'
                               : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-white'
                           }`}
@@ -2093,7 +1808,7 @@ function ConcessionsContent() {
                         </button>
                       )}
                       {activeTicket.seats.map((seat) => {
-                        const fullTarget = `${activeTicket.auditorium || (circuitAuditoriums[0]?.name ?? '')}, Seat ${seat}`
+                        const fullTarget = seatDestination(activeTicket.auditorium, [seat])
                         const isSelected = deliverySeat === fullTarget
                         return (
                           <button
@@ -2112,9 +1827,9 @@ function ConcessionsContent() {
                       })}
                       <button
                         type="button"
-                        onClick={() => setDeliverySeat('Express VIP Pickup Counter')}
+                        onClick={() => setDeliverySeat(PICKUP_COUNTER)}
                         className={`text-[10px] px-2 py-0.5 rounded border transition ${
-                          deliverySeat === 'Express VIP Pickup Counter'
+                          deliverySeat === PICKUP_COUNTER
                             ? 'bg-amber-500 text-black border-amber-400 font-bold'
                             : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-white'
                         }`}
@@ -2126,9 +1841,10 @@ function ConcessionsContent() {
 
                   <input
                     type="text"
+                    id="delivery-seat"
                     value={deliverySeat}
                     onChange={(e) => setDeliverySeat(e.target.value)}
-                    placeholder={`e.g. ${circuitAuditoriums[0]?.name || 'Auditorium'}, Seat B3`}
+                    placeholder="e.g. Auditorium 1, Seat B3"
                     className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
                   />
                   <p className="text-[10px] text-zinc-500">
@@ -2140,7 +1856,7 @@ function ConcessionsContent() {
                 <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950 p-3">
                   <div className="flex items-center justify-between text-xs text-zinc-400">
                     <span className="font-semibold text-zinc-300">Payment Method:</span>
-                    <span className="text-[11px] text-zinc-500 font-mono">1-Click Auth</span>
+                    <span className="text-[11px] text-zinc-500 font-mono">Charged on confirm</span>
                   </div>
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <button
@@ -2153,7 +1869,7 @@ function ConcessionsContent() {
                       }`}
                     >
                       <Wallet className="h-3.5 w-3.5 text-amber-400" />
-                      <span>Wallet (${walletBalance.toFixed(2)})</span>
+                      <span>Wallet{walletBalance !== null && ` ($${walletBalance.toFixed(2)})`}</span>
                     </button>
                     <button
                       type="button"
@@ -2178,26 +1894,21 @@ function ConcessionsContent() {
 
                 {/* Summary */}
                 <div className="space-y-1 text-xs border-t border-zinc-800 pt-3 text-zinc-400">
-                  <div className="flex justify-between">
-                    <span>Subtotal</span>
-                    <span className="text-white">${cartSubtotal.toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Sales Tax (8%)</span>
-                    <span className="text-white">${cartTax.toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between font-bold text-sm text-white pt-1 border-t border-zinc-800">
-                    <span>Total</span>
-                    <span className="text-emerald-400">${cartTotal.toFixed(2)}</span>
-                  </div>
+                  <QuoteLines
+                    quote={quote}
+                    isQuoting={isQuoting}
+                    error={quoteError}
+                    onRetry={retryQuote}
+                    totalLabel="Total"
+                  />
                 </div>
 
                 <button
                   onClick={handlePlaceOrder}
-                  disabled={isPlacingOrder}
+                  disabled={!quote || isPlacingOrder}
                   className="w-full py-3 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 text-black font-bold text-xs hover:opacity-90 transition active:scale-95 shadow-lg shadow-amber-500/20"
                 >
-                  {isPlacingOrder ? 'Dispatching to Kitchen...' : `Confirm & Pay with ${paymentMethod === 'WALLET' ? 'Wallet' : 'Card'} ($${cartTotal.toFixed(2)})`}
+                  {isPlacingOrder ? 'Dispatching to Kitchen...' : `Confirm & Pay with ${paymentMethod === 'WALLET' ? 'Wallet' : 'Card'}${quote ? ` ($${quote.total.toFixed(2)})` : ''}`}
                 </button>
               </div>
             ) : (
@@ -2206,143 +1917,28 @@ function ConcessionsContent() {
                 <p className="text-xs">Your tray is currently empty.</p>
               </div>
             )}
-          </div>
-        </div>
+        </Modal>
       )}
 
-      {/* SplitMoney Squad Bill Splitting Modal */}
-      {isSplitModalOpen && splitExpenseData && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in overflow-y-auto">
-          <div className="relative w-full max-w-lg rounded-2xl border border-indigo-500/30 bg-[#121214] p-6 shadow-2xl space-y-5 my-8">
-            {/* Header */}
-            <div className="flex items-start justify-between border-b border-zinc-800 pb-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600/20 text-indigo-400 border border-indigo-500/30">
-                    <Users className="h-4 w-4" />
-                  </div>
-                  <h3 className="text-lg font-bold text-white tracking-tight">
-                    Split F&B Bill with Squad
-                  </h3>
-                  <span className="rounded bg-indigo-500/20 px-2 py-0.5 text-[10px] font-bold text-indigo-300 border border-indigo-500/30">
-                    SplitMoney Domain
-                  </span>
-                </div>
-                <p className="mt-1 text-xs text-zinc-400">
-                  {splitExpenseData.name}
-                </p>
-              </div>
-              <button
-                onClick={() => setIsSplitModalOpen(false)}
-                className="rounded-lg p-1.5 text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            {/* Total & Summary Banner */}
-            <div className="flex items-center justify-between p-4 rounded-xl bg-zinc-900 border border-zinc-800">
-              <div>
-                <span className="text-[10px] uppercase font-bold text-zinc-500 tracking-wider">
-                  Total Gourmet Bill
-                </span>
-                <p className="text-2xl font-black text-white">
-                  ${splitExpenseData.totalAmount?.toFixed(2)}
-                </p>
-              </div>
-              <div className="text-right">
-                <span className="text-[10px] uppercase font-bold text-emerald-400 tracking-wider">
-                  Covered By
-                </span>
-                <p className="text-sm font-semibold text-zinc-200">
-                  {splitExpenseData.paidByUserName} (You)
-                </p>
-              </div>
-            </div>
-
-            {/* Squad Members Breakdown */}
-            <div className="space-y-2.5">
-              <span className="text-xs font-semibold text-zinc-400 uppercase tracking-wider block">
-                Squad Shares ({splitExpenseData.shares?.length ?? 0} members)
-              </span>
-              <div className="space-y-2">
-                {splitExpenseData.shares?.map((share: any) => {
-                  const isPayer = share.userId === splitExpenseData.paidByUserId
-                  return (
-                    <div
-                      key={share.userId}
-                      className="flex items-center justify-between p-3 rounded-xl bg-zinc-900/60 border border-zinc-800/80 hover:border-zinc-700 transition"
-                    >
-                      <div className="flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center text-xs font-bold text-white shadow">
-                          {share.userName?.charAt(0) ?? 'U'}
-                        </div>
-                        <div>
-                          <p className="text-xs font-bold text-white">
-                            {share.userName} {isPayer ? '(You)' : ''}
-                          </p>
-                          <p className="text-[11px] font-mono text-zinc-400">
-                            ${share.shareAmount?.toFixed(2)}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div>
-                        {isPayer ? (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400 bg-emerald-950/40 border border-emerald-500/20 px-2 py-1 rounded-lg">
-                            <CheckCircle2 className="h-3 w-3" /> Payer (Settled)
-                          </span>
-                        ) : share.isPaid ? (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400 bg-emerald-950/40 border border-emerald-500/20 px-2 py-1 rounded-lg">
-                            <CheckCircle2 className="h-3 w-3" /> Paid ({share.paymentMethod})
-                          </span>
-                        ) : (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              onClick={() => handleSettleShare(splitExpenseData.id, share.userId, 'WALLET')}
-                              disabled={isSettlingShare}
-                              className="flex items-center gap-1 rounded-lg bg-emerald-600/20 border border-emerald-500/30 px-2 py-1 text-[10px] font-bold text-emerald-300 hover:bg-emerald-600/30 transition disabled:opacity-50"
-                              title="Settle using CineCash Wallet"
-                            >
-                              <Wallet className="h-2.5 w-2.5" /> Wallet
-                            </button>
-                            <button
-                              onClick={() => handleSettleShare(splitExpenseData.id, share.userId, 'STRIPE_CARD')}
-                              disabled={isSettlingShare}
-                              className="flex items-center gap-1 rounded-lg bg-indigo-600/20 border border-indigo-500/30 px-2 py-1 text-[10px] font-bold text-indigo-300 hover:bg-indigo-600/30 transition disabled:opacity-50"
-                              title="Settle using Stripe Card Gateway"
-                            >
-                              <CreditCard className="h-2.5 w-2.5" /> Card
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-
-            {/* Modal Footer */}
-            <div className="flex items-center justify-between pt-3 border-t border-zinc-800">
-              <span className="text-[11px] text-zinc-500">
-                Split equal among squad. 1-click settlements update ledger.
-              </span>
-              <button
-                onClick={() => setIsSplitModalOpen(false)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-zinc-300 hover:text-white bg-zinc-800 hover:bg-zinc-700 transition"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
+      {isSplitModalOpen && activeOrder && currentUser && (
+        <SplitBillModal
+          name={`Gourmet F&B Order (${activeOrder.orderId})`}
+          totalAmount={activeOrder.totalAmount}
+          referenceType="CONCESSION_ORDER"
+          referenceId={activeOrder.orderId}
+          currentUserEmail={currentUser.email}
+          onClose={() => setIsSplitModalOpen(false)}
+        />
       )}
 
       {/* F&B Order History Modal */}
       {isOrderHistoryOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in">
-          <div className="relative w-full max-w-2xl rounded-3xl border border-amber-500/30 bg-[#121214] p-7 shadow-2xl space-y-6 max-h-[85vh] overflow-y-auto">
+        <Modal
+          label="Order history"
+          onClose={() => setIsOrderHistoryOpen(false)}
+          overlayClassName="bg-black/85 backdrop-blur-md animate-fade-in"
+          className="relative w-full max-w-2xl rounded-3xl border border-amber-500/30 bg-[#121214] p-7 shadow-2xl space-y-6 max-h-[85vh] overflow-y-auto"
+        >
             <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-600/20 text-amber-400 border border-amber-500/30">
@@ -2356,6 +1952,7 @@ function ConcessionsContent() {
                 </div>
               </div>
               <button
+                aria-label="Close"
                 onClick={() => setIsOrderHistoryOpen(false)}
                 className="text-zinc-400 hover:text-white p-1 rounded-lg"
               >
@@ -2369,7 +1966,7 @@ function ConcessionsContent() {
                   No previous F&B orders recorded yet.
                 </div>
               ) : (
-                allOrders.map((ord: any) => {
+                allOrders.map((ord) => {
                   const statusColors =
                     ord.status === 'DELIVERED'
                       ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
@@ -2393,7 +1990,7 @@ function ConcessionsContent() {
                             {ord.status}
                           </span>
                           <span className="font-mono font-bold text-white text-xs">
-                            ${(ord.totalAmount || 0).toFixed(2)}
+                            ${ord.totalAmount.toFixed(2)}
                           </span>
                         </div>
                       </div>
@@ -2402,12 +1999,12 @@ function ConcessionsContent() {
                       <div className="text-xs text-zinc-400">
                         {ord.items && ord.items.length > 0 ? (
                           <div className="flex flex-wrap gap-2">
-                            {ord.items.map((it: any, idx: number) => (
+                            {ord.items.map((it, idx) => (
                               <span
                                 key={idx}
                                 className="rounded-lg bg-zinc-900 border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300"
                               >
-                                {it.name || 'Gourmet Selection'} x{it.quantity || 1}
+                                {it.name ?? it.id} x{it.quantity}
                               </span>
                             ))}
                           </div>
@@ -2420,14 +2017,7 @@ function ConcessionsContent() {
                         <span>{ord.createdAt ? new Date(ord.createdAt).toLocaleString() : 'Recent'}</span>
                         <button
                           onClick={() => {
-                            setActiveOrder({
-                              orderId: ord.orderId,
-                              total: ord.totalAmount,
-                              seat: ord.deliverySeat,
-                              itemsCount: ord.items?.length || 1,
-                              status: ord.status === 'PREPARING' ? 'PREPARING' : 'READY',
-                              estimatedMinutes: ord.estimatedMinutes || 5,
-                            })
+                            setActiveOrderId(ord.orderId)
                             setIsOrderHistoryOpen(false)
                             showNotice(`Tracking order ${ord.orderId} in live monitor`)
                           }}
@@ -2450,100 +2040,86 @@ function ConcessionsContent() {
                 Close
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
       </>
     )}
 
-    {/* Physical POS Thermal Receipt Slip Modal */}
-    {posReceiptModal && (
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-        <div className="relative w-full max-w-sm rounded-2xl bg-zinc-950 border border-zinc-800 p-6 shadow-2xl space-y-4 text-xs font-mono">
-          <div className="text-center border-b border-dashed border-zinc-700 pb-3 space-y-1">
-            <div className="flex items-center justify-center gap-1.5 text-base font-bold text-white">
-              <UtensilsCrossed className="h-4 w-4 text-amber-400" />
-              <span>CINEMIND GOURMET POS</span>
-            </div>
-            <p className="text-[10px] text-zinc-500">{posReceiptModal.register}</p>
-            <p className="text-[10px] text-zinc-400">Cashier: {posReceiptModal.cashier}</p>
-            <p className="text-[10px] text-zinc-500">{posReceiptModal.timestamp}</p>
-          </div>
-
-          <div className="border-b border-dashed border-zinc-700 pb-2 space-y-0.5">
-            <div className="flex justify-between">
-              <span className="text-zinc-400">Order ID:</span>
-              <span className="text-white font-bold">{posReceiptModal.orderId}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-zinc-400">Customer:</span>
-              <span className="text-white">{posReceiptModal.customerName}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-zinc-400">Destination:</span>
-              <span className="text-amber-400 font-bold">{posReceiptModal.seat}</span>
-            </div>
-          </div>
-
-          <div className="space-y-1.5 py-1 border-b border-dashed border-zinc-700">
-            {posReceiptModal.items.map((it: any, i: number) => (
-              <div key={i} className="flex justify-between">
-                <span>{it.quantity}x {it.name}</span>
-                <span>${(it.price * it.quantity).toFixed(2)}</span>
-              </div>
-            ))}
-          </div>
-
-          <div className="space-y-1 pt-1 border-b border-dashed border-zinc-700 pb-2 text-zinc-400">
-            <div className="flex justify-between">
-              <span>Subtotal</span>
-              <span>${posReceiptModal.subtotal.toFixed(2)}</span>
-            </div>
-            <div className="flex justify-between">
-              <span>Tax (8%)</span>
-              <span>${posReceiptModal.tax.toFixed(2)}</span>
-            </div>
-            {posReceiptModal.discount !== 'NONE' && (
-              <div className="flex justify-between text-amber-400">
-                <span>Discount</span>
-                <span>{posReceiptModal.discount === 'STAFF_20' ? '-20% Staff' : '100% VIP Comp'}</span>
-              </div>
-            )}
-            <div className="flex justify-between font-bold text-white text-sm pt-1">
-              <span>TOTAL PAID</span>
-              <span className="text-emerald-400 font-mono">${posReceiptModal.total.toFixed(2)}</span>
-            </div>
-          </div>
-
-          {posReceiptModal.paymentType === 'CASH' && (
-            <div className="space-y-0.5 text-zinc-400 pb-2 border-b border-dashed border-zinc-700">
-              <div className="flex justify-between">
-                <span>Cash Tendered</span>
-                <span>${(posReceiptModal.cashTendered || 0).toFixed(2)}</span>
-              </div>
-              <div className="flex justify-between font-bold text-emerald-400">
-                <span>Change Given</span>
-                <span>${(posReceiptModal.changeDue || 0).toFixed(2)}</span>
-              </div>
-            </div>
-          )}
-
-          <div className="text-center pt-2 text-[10px] text-zinc-500">
-            *** TRANSMITTED TO KITCHEN DISPLAY ***
-          </div>
-
-          <div className="flex gap-2 pt-2">
-            <button
-              onClick={() => setPosReceiptModal(null)}
-              className="flex-1 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold transition text-center"
-            >
-              New POS Sale
-            </button>
-          </div>
-        </div>
-      </div>
+    {isSignInPromptOpen && (
+      <SignInPromptModal
+        title="Sign In to Order"
+        description="The menu is open to all guests. Sign in to pay, follow your order, and have it delivered to your seat."
+        redirect="/concessions"
+        onClose={() => setIsSignInPromptOpen(false)}
+      />
     )}
+
+    {posReceipt && <PosReceiptModal {...posReceipt} onClose={() => setPosReceipt(null)} />}
     </div>
+  )
+}
+
+function ReceiptLine({ label, value, strong = false }: { label: string; value: string; strong?: boolean }) {
+  return (
+    <div className={`flex justify-between ${strong ? 'font-bold text-white text-sm pt-1' : ''}`}>
+      <span>{label}</span>
+      <span className={strong ? 'text-emerald-400' : ''}>{value}</span>
+    </div>
+  )
+}
+
+function PosReceiptModal({ order, quote, cashier, paymentType, cashTendered, onClose }: PosReceipt & { onClose: () => void }) {
+  return (
+    <Modal
+      label={`Receipt for order ${order.orderId}`}
+      onClose={onClose}
+      overlayClassName="bg-black/80 backdrop-blur-md animate-fade-in"
+      className="relative w-full max-w-sm rounded-2xl bg-zinc-950 border border-zinc-800 p-6 shadow-2xl space-y-4 text-xs font-mono"
+    >
+      <div className="text-center border-b border-dashed border-zinc-700 pb-3 space-y-1">
+        <div className="flex items-center justify-center gap-1.5 text-base font-bold text-white">
+          <UtensilsCrossed className="h-4 w-4 text-amber-400" />
+          <span>CINEMIND GOURMET POS</span>
+        </div>
+        <p className="text-[10px] text-zinc-400">Cashier: {cashier}</p>
+        <p className="text-[10px] text-zinc-500">{new Date(order.createdAt).toLocaleString()}</p>
+      </div>
+
+      <div className="border-b border-dashed border-zinc-700 pb-2 space-y-0.5 text-zinc-400">
+        <ReceiptLine label="Order ID:" value={order.orderId} />
+        <ReceiptLine label="Destination:" value={order.deliverySeat} />
+      </div>
+
+      <div className="space-y-1.5 py-1 border-b border-dashed border-zinc-700">
+        {order.items.map((it) => (
+          <ReceiptLine key={it.id} label={`${it.quantity}x ${it.name}`} value={`$${(it.price * it.quantity).toFixed(2)}`} />
+        ))}
+      </div>
+
+      <div className="space-y-1 pt-1 border-b border-dashed border-zinc-700 pb-2 text-zinc-400">
+        <ReceiptLine label="Subtotal" value={`$${quote.subtotal.toFixed(2)}`} />
+        {quote.discount > 0 && <ReceiptLine label="Discount" value={`-$${quote.discount.toFixed(2)}`} />}
+        <ReceiptLine label="Tax" value={`$${quote.tax.toFixed(2)}`} />
+        <ReceiptLine label={`TOTAL PAID (${paymentType})`} value={`$${order.totalAmount.toFixed(2)}`} strong />
+      </div>
+
+      {paymentType === 'CASH' && (
+        <div className="space-y-0.5 text-zinc-400 pb-2 border-b border-dashed border-zinc-700">
+          <ReceiptLine label="Cash Tendered" value={`$${cashTendered.toFixed(2)}`} />
+          <ReceiptLine label="Change Given" value={`$${(cashTendered - order.totalAmount).toFixed(2)}`} />
+        </div>
+      )}
+
+      <div className="text-center pt-2 text-[10px] text-zinc-500">*** SENT TO KITCHEN DISPLAY ***</div>
+
+      <button
+        type="button"
+        onClick={onClose}
+        className="w-full py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold transition text-center"
+      >
+        New POS Sale
+      </button>
+    </Modal>
   )
 }
 

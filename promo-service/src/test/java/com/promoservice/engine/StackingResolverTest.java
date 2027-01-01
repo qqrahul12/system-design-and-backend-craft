@@ -47,7 +47,7 @@ class StackingResolverTest {
                 10, true, "EXCLUSIVE_GROUP",
                 new DefaultConditionNode("GREATER_THAN", "cart.subtotal_cents", 10000L, null),
                 List.of(new DefaultActionDefinition("DISCOUNT_PERCENT", 1, Map.of("percentage", 50))),
-                null, null, true
+                null, null, true, null, null
         );
 
         // Promo 2: Combinable $10 Flat Off (isExclusive = false)
@@ -56,7 +56,7 @@ class StackingResolverTest {
                 1, false, "CART_DISCOUNT",
                 new DefaultConditionNode("GREATER_THAN", "cart.subtotal_cents", 10000L, null),
                 List.of(new DefaultActionDefinition("DISCOUNT_FLAT", 1, Map.of("discount_cents", 1000))),
-                null, null, true
+                null, null, true, null, null
         );
 
         // Promo 3: Combinable Free Shipping (isExclusive = false)
@@ -65,7 +65,7 @@ class StackingResolverTest {
                 1, false, "SHIPPING",
                 new DefaultConditionNode("GREATER_THAN", "cart.subtotal_cents", 10000L, null),
                 List.of(new DefaultActionDefinition("FREE_SHIPPING", 2, Map.of())),
-                null, null, true
+                null, null, true, null, null
         );
 
         CartContext cart = new DefaultCartContext("c1", "tenant1", "USD", 20000L, 1000L, List.of(), Map.of()); // Subtotal $200, Shipping $10
@@ -91,7 +91,7 @@ class StackingResolverTest {
                 5, false, "CART_DISCOUNT",
                 null, // No conditions (always passes)
                 List.of(new DefaultActionDefinition("DISCOUNT_PERCENT", 1, Map.of("percentage", 20))),
-                null, null, true
+                null, null, true, null, null
         );
 
         // Promo B: Free Shipping (Stacking Group: SHIPPING)
@@ -100,7 +100,7 @@ class StackingResolverTest {
                 1, false, "SHIPPING",
                 null,
                 List.of(new DefaultActionDefinition("FREE_SHIPPING", 2, Map.of())),
-                null, null, true
+                null, null, true, null, null
         );
 
         CartContext cart = new DefaultCartContext("c1", "tenant1", "USD", 10000L, 1500L, List.of(), Map.of()); // Subtotal $100, Shipping $15

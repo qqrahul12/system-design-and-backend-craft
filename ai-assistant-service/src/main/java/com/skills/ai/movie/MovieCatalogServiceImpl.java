@@ -2,7 +2,9 @@ package com.skills.ai.movie;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.skills.ai.persistence.queries.MovieSqlQueries;
+import com.skills.ai.util.AfterCommit;
 import com.skills.ai.util.JsonUtils;
+import com.skills.ai.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,7 +18,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 import static com.skills.ai.persistence.queries.MovieSqlQueries.*;
@@ -36,7 +37,6 @@ public class MovieCatalogServiceImpl implements MovieCatalogService {
 
     private final JdbcTemplate jdbcTemplate;
     private final StringRedisTemplate redisTemplate;
-    private final AtomicLong idSequence = new AtomicLong(100);
     private final ChatClient geminiChatClient;
     private final ChatClient groqChatClient;
 
@@ -50,19 +50,6 @@ public class MovieCatalogServiceImpl implements MovieCatalogService {
         this.redisTemplate = redisTemplate;
         this.geminiChatClient = geminiChatClient;
         this.groqChatClient = groqChatClient;
-        syncSequenceFromDatabase();
-    }
-
-    private void syncSequenceFromDatabase() {
-        if (jdbcTemplate == null) return;
-        try {
-            Long maxId = jdbcTemplate.queryForObject(SELECT_MAX_ID, Long.class);
-            if (maxId != null && maxId > 100) {
-                idSequence.set(maxId);
-            }
-        } catch (Exception e) {
-            log.warn("Failed to synchronize movie sequence: {}", e.getMessage());
-        }
     }
 
     private Movie mapRow(ResultSet rs, int rowNum) throws SQLException {
@@ -102,7 +89,7 @@ public class MovieCatalogServiceImpl implements MovieCatalogService {
     }
 
     private int saveMovieToDatabase(Movie m) {
-        String seatsCsv = m.getSuggestedSeats() != null ? String.join(", ", m.getSuggestedSeats()) : "C3, C4";
+        String seatsCsv = m.getSuggestedSeats() != null ? String.join(", ", m.getSuggestedSeats()) : null;
         return jdbcTemplate.update(
             UPSERT_MOVIE,
             m.getId(), m.getTitle(), m.getGenre(), m.getRating(), m.getYear(), m.getReleaseDate(),
@@ -115,6 +102,10 @@ public class MovieCatalogServiceImpl implements MovieCatalogService {
     }
 
     private void evictMovieCaches(Long movieId) {
+        AfterCommit.run(() -> evictNow(movieId));
+    }
+
+    private void evictNow(Long movieId) {
         if (redisTemplate != null) {
             try {
                 redisTemplate.delete(REDIS_KEY_MOVIES_ALL);
@@ -232,9 +223,9 @@ public class MovieCatalogServiceImpl implements MovieCatalogService {
     @Override
     @Transactional
     public Movie createMovie(Movie movie) {
-        if (movie.getId() == null) {
-            movie.setId(idSequence.incrementAndGet());
-        }
+        if (movie.getTitle() == null || movie.getTitle().isBlank()) throw ApiException.badRequest("The film needs a title.");
+        // Always a new id: a caller-supplied one could overwrite another film.
+        movie.setId(jdbcTemplate.queryForObject("SELECT nextval('movies_id_seq')", Long.class));
         if (movie.getReleaseDate() != null && !movie.getReleaseDate().isBlank()) {
             try {
                 if (movie.getYear() == null) {

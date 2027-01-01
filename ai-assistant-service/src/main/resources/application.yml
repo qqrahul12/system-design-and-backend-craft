@@ -1,39 +1,57 @@
 server:
   port: ${PORT:8080}
   shutdown: graceful
+  forward-headers-strategy: framework
+  servlet:
+    session:
+      timeout: 12h
+      cookie:
+        name: cinemind_session
+        http-only: true
+        secure: ${SESSION_COOKIE_SECURE:false} # true wherever the site is served over HTTPS
+        same-site: ${SESSION_COOKIE_SAME_SITE:lax} # "none" when UI and API are on different sites
+
+cinemind:
+  auth:
+    demo-personas: ${DEMO_PERSONAS_ENABLED:false} # one-click sign-in to seeded accounts; never in production
+    admin-email: ${ADMIN_EMAIL:}
+    admin-password: ${ADMIN_PASSWORD:}
+  web:
+    allowed-origins: ${ALLOWED_ORIGINS:http://localhost:3000,http://localhost:3001}
+  ticket:
+    hmac-secret: ${TICKET_HMAC_SECRET:}
 
 spring:
   application:
     name: ai-assistant-service
 
+  # Defaults point at the local containers in docker-compose.ai.yml. A hosted
+  # database or cache must be named explicitly, so nobody reaches one by accident.
   datasource:
-    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://cinemind-low-grain.bulrush.cloud.layerbase.dev:5432/cinemind?sslmode=require}
-    driver-class-name: ${SPRING_DATASOURCE_DRIVER:org.postgresql.Driver}
-    username: ${SPRING_DATASOURCE_USERNAME:postgres}
-    password: ${SPRING_DATASOURCE_PASSWORD:}
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/cinemind}
+    username: ${SPRING_DATASOURCE_USERNAME:cinemind}
+    password: ${SPRING_DATASOURCE_PASSWORD:cinemind}
     hikari:
       maximum-pool-size: ${HIKARI_MAX_POOL_SIZE:10}
       minimum-idle: ${HIKARI_MIN_IDLE:2}
       idle-timeout: 30000
       max-lifetime: 180000
       connection-timeout: 10000
-      keepalive-time: 20000
+      keepalive-time: 30000
       validation-timeout: 2500
-  sql:
-    init:
-      mode: ${SPRING_SQL_INIT_MODE:always}
-      schema-locations: classpath:schema.sql
-      continue-on-error: true
+  flyway:
+    baseline-on-migrate: true # adopt databases created by the old schema.sql
+    baseline-version: 0
 
   data:
     redis:
-      host: ${SPRING_DATA_REDIS_HOST:cinecache-numb-cross.bulrush.cloud.layerbase.dev}
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
       port: ${SPRING_DATA_REDIS_PORT:6379}
-      username: ${SPRING_DATA_REDIS_USERNAME:default}
+      username: ${SPRING_DATA_REDIS_USERNAME:}
       password: ${SPRING_DATA_REDIS_PASSWORD:}
       database: 0
       ssl:
-        enabled: true
+        enabled: ${SPRING_DATA_REDIS_SSL_ENABLED:false}
       timeout: ${SPRING_DATA_REDIS_TIMEOUT:2000ms}
       connect-timeout: ${SPRING_DATA_REDIS_CONNECT_TIMEOUT:2000ms}
 
@@ -52,6 +70,7 @@ spring:
 # Provider API Keys & Base URLs
 ai:
   gemini:
+    embedding-url: https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent
     api-key: ${GEMINI_API_KEY:your-gemini-api-key-here}
     base-url: https://generativelanguage.googleapis.com/v1beta/openai
     model: gemini-3.8-flash
@@ -64,17 +83,17 @@ ai:
 
 logging:
   level:
-    com.skills.ai: DEBUG
+    com.skills.ai: ${APP_LOG_LEVEL:INFO}
     org.springframework.ai: INFO
 
 management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info
   endpoint:
     health:
-      show-details: always
+      show-details: never
       probes:
         enabled: true
   health:

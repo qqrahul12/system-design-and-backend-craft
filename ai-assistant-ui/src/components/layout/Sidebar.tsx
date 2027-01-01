@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import {
@@ -30,13 +30,25 @@ import {
   Layers,
 } from 'lucide-react'
 import { clsx } from 'clsx'
-import { authService, walletService, apiClient, Permissions, rbacPolicyEngine } from '@/services'
+import {
+  adminService,
+  authService,
+  concessionsService,
+  getErrorMessage,
+  notifyAuthChanged,
+  openLiveStream,
+  ORDER_EVENTS_PATH,
+  Permissions,
+  rbacPolicyEngine,
+  SEAT_EVENTS_PATH,
+  ticketService,
+  walletService,
+  type SeatEvent,
+} from '@/services'
+import { useAuth, useDemoPersonas } from '@/hooks/useAuth'
+import { useCheckoutKey } from '@/hooks/useCheckoutKey'
+import { Modal } from '@/components/ui/Modal'
 import { formatCurrency } from '@/services/walletService'
-
-const API_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
-    : 'http://localhost:8080'
 
 interface NavItem {
   href: string
@@ -94,7 +106,7 @@ const navSections: NavSection[] = [
         href: '/wallet',
         label: 'CineCash Digital Wallet',
         icon: Wallet,
-        description: 'Multi-currency stored value',
+        description: 'Balance & transactions',
         badge: 'VIP',
         requiresAuth: true,
         requiredPermissions: [Permissions.BOOK_SEATS, Permissions.ORDER_FNB],
@@ -110,11 +122,10 @@ const navSections: NavSection[] = [
       },
       {
         href: '/profile',
-        label: 'Profile & Persona Hub',
+        label: 'Profile Hub',
         icon: User,
-        description: 'Switch persona & roles',
+        description: 'Account & activity',
         requiresAuth: true,
-        requiredPermissions: [Permissions.VIEW_CATALOG],
       },
     ],
   },
@@ -142,7 +153,7 @@ const navSections: NavSection[] = [
         href: '/manager?tab=auth',
         label: 'Auth Flow Manager',
         icon: Key,
-        description: 'Sessions, tokens & revocation',
+        description: 'Current session & defenses',
         requiresAuth: true,
         requiredPermissions: [Permissions.MANAGE_RBAC, Permissions.ADMIN_ACCESS],
       },
@@ -232,153 +243,120 @@ const navSections: NavSection[] = [
 
 export default function Sidebar() {
   const pathname = usePathname()
-  const isLoggedOutPage = pathname === '/logout'
+  const { user: currentUser } = useAuth()
+  const { enabled: canSwitchPersona, personas } = useDemoPersonas()
   const [ticketCount, setTicketCount] = useState<number>(0)
   const [hasActiveOrder, setHasActiveOrder] = useState<boolean>(false)
-  const [currentUser, setCurrentUser] = useState<any>(null)
-  const [walletBalance, setWalletBalance] = useState<number>(0)
-  const [personas, setPersonas] = useState<any[]>([])
+  const [wallet, setWallet] = useState<{ balance: number; currency: string } | null>(null)
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false)
-  const [isTopUpLoading, setIsTopUpLoading] = useState<boolean>(false)
+  const [topUpAmount, setTopUpAmount] = useState<number | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [circuitOccupancy, setCircuitOccupancy] = useState<number | null>(null)
+  const topUpKey = useCheckoutKey(`sidebar:${currentUser?.email ?? ''}`)
 
-  const isAuthenticated = Boolean(
-    currentUser &&
-    currentUser.isAuthenticated &&
-    pathname !== '/logout'
+  const isAuthenticated = Boolean(currentUser && pathname !== '/logout')
+  const canPay = rbacPolicyEngine.hasAnyPermission(currentUser, [Permissions.BOOK_SEATS, Permissions.ORDER_FNB])
+  const canSeeAnalytics = rbacPolicyEngine.hasPermission(currentUser, Permissions.VIEW_BOX_OFFICE)
+
+  const loadTickets = useCallback(
+    () =>
+      ticketService
+        .getTickets()
+        .then((tickets) => setTicketCount(tickets.length))
+        .catch(() => {}),
+    []
+  )
+  const loadOrders = useCallback(
+    () =>
+      concessionsService
+        .getOrders()
+        .then((orders) => setHasActiveOrder(orders.some((o) => o.status === 'PREPARING' || o.status === 'READY')))
+        .catch(() => {}),
+    []
+  )
+  const loadWallet = useCallback(
+    () =>
+      walletService
+        .getWalletSummary()
+        .then((w) => setWallet({ balance: w.balance, currency: w.currency }))
+        .catch(() => setWallet(null)),
+    []
   )
 
-  const fetchAuthAndWallet = async () => {
-    const storedRole = typeof window !== 'undefined' ? localStorage.getItem('cinemind_role') : null
-    if (pathname === '/logout' || storedRole === 'ANONYMOUS') {
-      setCurrentUser(null)
-      setWalletBalance(0)
+  // Badges show the signed-in user's own data, so they only load and stream with a session
+  useEffect(() => {
+    if (!currentUser) {
+      setTicketCount(0)
+      setHasActiveOrder(false)
+      setWallet(null)
       return
     }
-    try {
-      const u = await authService.getCurrentUser()
-      if (u && u.isAuthenticated) {
-        setCurrentUser(u)
-        const w = await walletService.getWalletSummary().catch(() => null)
-        if (w) setWalletBalance(w.balance || 0)
-      } else {
-        setCurrentUser(null)
-        setWalletBalance(0)
-      }
+    loadTickets()
+    loadOrders()
+    loadWallet()
 
-      const p = await authService.getPersonas().catch(() => [])
-      if (Array.isArray(p)) setPersonas(p)
-
-      const a: any = await apiClient.get('/api/v1/admin/analytics/dashboard').catch(() => null)
-      if (a?.kpis?.circuitOccupancyRate) {
-        setCircuitOccupancy(a.kpis.circuitOccupancyRate)
-      }
-    } catch {
-      setCurrentUser(null)
-      setWalletBalance(0)
-    }
-  }
-
-  useEffect(() => {
-    fetchAuthAndWallet()
-
-    const handleAuthChange = () => {
-      fetchAuthAndWallet()
-    }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('cinemind-auth-changed', handleAuthChange)
-    }
-
-    // 1. Initial fetch
-    fetch(`${API_BASE}/api/v1/tickets`)
-      .then((r) => (r.ok ? r.json() : []))
-      .then((data) => {
-        if (Array.isArray(data)) setTicketCount(data.length)
-      })
-      .catch(() => {})
-
-    fetch(`${API_BASE}/api/v1/concessions/orders`)
-      .then((r) => (r.ok ? r.json() : []))
-      .then((data) => {
-        if (Array.isArray(data)) {
-          const active = data.some((o: any) => o.status === 'PREPARING' || o.status === 'READY')
-          setHasActiveOrder(active)
+    const seatSource = openLiveStream(SEAT_EVENTS_PATH)
+    seatSource.addEventListener('seat-update', (e: MessageEvent) => {
+      try {
+        const payload = JSON.parse(e.data) as SeatEvent
+        // The event may be about another patron, so read the own list again instead of counting
+        if (payload.event === 'TICKET_ISSUED') {
+          loadTickets()
+          loadWallet()
         }
-      })
-      .catch(() => {})
-
-    // 2. SSE Listeners for real-time badge updates
-    let seatSource: EventSource | null = null
-    let orderSource: EventSource | null = null
-
-    try {
-      seatSource = new EventSource(`${API_BASE}/api/v1/tickets/seats/stream`)
-      seatSource.addEventListener('seat-update', (e) => {
-        try {
-          const payload = JSON.parse(e.data)
-          if (payload?.event === 'TICKET_ISSUED') {
-            setTicketCount((prev) => prev + 1)
-            fetch(`${API_BASE}/api/v1/wallet`)
-              .then((r) => (r.ok ? r.json() : null))
-              .then((w) => { if (w) setWalletBalance(w.balance) })
-              .catch(() => {})
-          }
-        } catch {}
-      })
-    } catch {}
-
-    try {
-      orderSource = new EventSource(`${API_BASE}/api/v1/concessions/orders/stream`)
-      orderSource.addEventListener('order-update', (e) => {
-        try {
-          const order = JSON.parse(e.data)
-          if (order) {
-            setHasActiveOrder(order.status === 'PREPARING' || order.status === 'READY')
-          }
-        } catch {}
-      })
-    } catch {}
+      } catch {
+        // Ignore a malformed event
+      }
+    })
+    seatSource.onresume = () => {
+      loadTickets()
+      loadWallet()
+    }
+    const orderSource = openLiveStream(ORDER_EVENTS_PATH)
+    orderSource.onresume = loadOrders
+    orderSource.addEventListener('order-update', loadOrders)
 
     return () => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('cinemind-auth-changed', handleAuthChange)
-      }
-      if (seatSource) seatSource.close()
-      if (orderSource) orderSource.close()
+      seatSource.close()
+      orderSource.close()
     }
-  }, [pathname])
+  }, [currentUser, loadTickets, loadOrders, loadWallet])
+
+  useEffect(() => {
+    setCircuitOccupancy(null)
+    if (!canSeeAnalytics) return
+    adminService
+      .getAnalytics()
+      .then((a) => setCircuitOccupancy(a.kpis.circuitOccupancyRate ?? null))
+      .catch(() => {})
+  }, [canSeeAnalytics])
+
+  useEffect(() => {
+    if (!notice) return
+    const timer = setTimeout(() => setNotice(null), 4000)
+    return () => clearTimeout(timer)
+  }, [notice])
 
   const handleRoleSwitch = async (roleName: string) => {
     try {
       const u = await authService.switchRole(roleName)
-      if (u) {
-        if (typeof window !== 'undefined') {
-          localStorage.setItem('cinemind_role', u.role)
-        }
-        setCurrentUser(u.isAuthenticated ? u : null)
-        setNotice(`Switched persona to ${u.name || (u as any).fullName} (${(u as any).roleDisplayName || u.role})`)
-        setTimeout(() => setNotice(null), 3000)
-        const w = await walletService.getWalletSummary().catch(() => null)
-        if (w) setWalletBalance(w.balance || 0)
-      }
-    } catch {}
+      setNotice(`Switched persona to ${u.fullName || u.name} (${u.roleDisplayName || u.role})`)
+    } catch (err) {
+      setNotice(getErrorMessage(err, 'Could not switch persona'))
+    }
   }
 
   const handleWalletTopUp = async (amount: number) => {
-    setIsTopUpLoading(true)
+    setTopUpAmount(amount)
     try {
-      const txn = await walletService.topUp(amount, 'Stripe Instant ACH / Card')
-      if (txn) {
-        setWalletBalance(txn.balanceAfter)
-        setNotice(`Added $${amount.toFixed(2)} to CineMind Wallet!`)
-        setTimeout(() => setNotice(null), 3000)
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new Event('cinemind-auth-changed'))
-        }
-      }
-    } catch {} finally {
-      setIsTopUpLoading(false)
+      await walletService.topUp(amount, topUpKey.getKey(String(amount)))
+      topUpKey.renew()
+      setNotice(`Added ${formatCurrency(amount, wallet?.currency)} to CineMind Wallet!`)
+      notifyAuthChanged()
+    } catch (err) {
+      setNotice(getErrorMessage(err, 'Top-up failed. You can safely try again.'))
+    } finally {
+      setTopUpAmount(null)
     }
   }
 
@@ -443,7 +421,7 @@ export default function Sidebar() {
           <button
             onClick={() => setIsModalOpen(true)}
             className="w-full flex items-center justify-between p-2 rounded-xl bg-[#161616] hover:bg-[#202020] border border-[#242424] transition text-left group shadow-sm"
-            title="Click to switch active role or top up wallet"
+            title="Open account and wallet"
           >
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="relative">
@@ -466,10 +444,10 @@ export default function Sidebar() {
                 </p>
               </div>
             </div>
-            {rbacPolicyEngine.hasAnyPermission(currentUser, [Permissions.BOOK_SEATS, Permissions.ORDER_FNB]) && (
+            {canPay && (
               <div className="text-right shrink-0">
                 <span className="text-[11px] font-mono font-bold text-emerald-400 block">
-                  {formatCurrency(walletBalance, currentUser?.currency || 'USD')}
+                  {wallet ? formatCurrency(wallet.balance, wallet.currency) : '—'}
                 </span>
                 <span className="text-[9px] text-[#666] font-mono">Wallet</span>
               </div>
@@ -601,14 +579,17 @@ export default function Sidebar() {
       {notice && (
         <div className="fixed bottom-6 left-6 z-50 flex items-center gap-2 rounded-xl border border-purple-500/40 bg-purple-950/95 px-4 py-2.5 text-xs text-purple-200 shadow-2xl backdrop-blur-md animate-slide-up">
           <CheckCircle2 className="h-4 w-4 text-purple-400" />
-          <span>{notice}</span>
+          <span role="status">{notice}</span>
         </div>
       )}
 
       {/* Role Switcher & Fintech Wallet Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in">
-          <div className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-[#141414] p-6 space-y-6 shadow-2xl">
+        <Modal
+          label="Account and wallet"
+          onClose={() => setIsModalOpen(false)}
+          className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-[#141414] p-6 space-y-6 shadow-2xl"
+        >
             {/* Modal Header */}
             <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
               <div className="flex items-center gap-2.5">
@@ -616,11 +597,12 @@ export default function Sidebar() {
                   <UserCheck className="h-5 w-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">Auth Role & Fintech Wallet Hub</h3>
-                  <p className="text-xs text-zinc-400">Switch personas or reload stored-value CineCash</p>
+                  <h3 className="text-base font-bold text-white">Account & Wallet Hub</h3>
+                  <p className="text-xs text-zinc-400">Reload stored-value CineCash</p>
                 </div>
               </div>
               <button
+                aria-label="Close"
                 onClick={() => setIsModalOpen(false)}
                 className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
               >
@@ -629,7 +611,7 @@ export default function Sidebar() {
             </div>
 
             {/* Fintech Digital Wallet Card */}
-            <div className="rounded-xl border border-emerald-500/30 bg-gradient-to-r from-emerald-950/30 via-zinc-900 to-zinc-900 p-4 space-y-3">
+            {canPay && <div className="rounded-xl border border-emerald-500/30 bg-gradient-to-r from-emerald-950/30 via-zinc-900 to-zinc-900 p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Wallet className="h-4 w-4 text-emerald-400" />
@@ -643,9 +625,9 @@ export default function Sidebar() {
               <div className="flex items-baseline justify-between pt-1">
                 <div>
                   <span className="text-2xl font-mono font-extrabold text-white">
-                    {formatCurrency(walletBalance, currentUser?.currency || 'USD')}
+                    {wallet ? formatCurrency(wallet.balance, wallet.currency) : '—'}
                   </span>
-                  <span className="text-xs text-zinc-400 ml-1.5 font-mono">{currentUser?.currency || 'USD'}</span>
+                  <span className="text-xs text-zinc-400 ml-1.5 font-mono">{wallet?.currency}</span>
                 </div>
                 <span className="text-xs text-zinc-400 font-mono">1-Click Booking Ready</span>
               </div>
@@ -657,17 +639,17 @@ export default function Sidebar() {
                   <button
                     key={amt}
                     onClick={() => handleWalletTopUp(amt)}
-                    disabled={isTopUpLoading}
+                    disabled={topUpAmount !== null}
                     className="flex-1 py-1 px-2 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-xs font-mono font-bold transition disabled:opacity-50"
                   >
-                    +{formatCurrency(amt, currentUser?.currency || 'USD')}
+                    +{formatCurrency(amt, wallet?.currency)}
                   </button>
                 ))}
               </div>
-            </div>
+            </div>}
 
-            {/* Role Persona Switcher */}
-            <div className="space-y-2.5">
+            {/* Role Persona Switcher (demo mode only) */}
+            {canSwitchPersona && <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
                   Select Active Authenticated Persona
@@ -676,7 +658,7 @@ export default function Sidebar() {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {(personas && personas.length > 0 ? personas : []).map((p) => {
+                {personas.map((p) => {
                   const isCurrent = (currentUser?.userId && p.userId && currentUser.userId === p.userId) || (currentUser?.email && p.email && currentUser.email.toLowerCase() === p.email.toLowerCase()) || currentUser?.role === p.role
                   const displayName = p.fullName || p.name || p.roleDisplayName || p.role
                   const badgeText = p.roleDisplayName || p.role
@@ -700,9 +682,8 @@ export default function Sidebar() {
                   )
                 })}
               </div>
-            </div>
-          </div>
-        </div>
+            </div>}
+        </Modal>
       )}
     </aside>
   )

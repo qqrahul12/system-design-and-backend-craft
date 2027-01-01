@@ -1,10 +1,12 @@
 package com.skills.fc.requestDTO;
 
-import com.skills.fc.model.OrderItem;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
 
-import java.math.BigDecimal;
 import java.util.List;
 import java.util.UUID;
 
-public record CreateOrderRequest(List<OrderItemRequest> orderItemList, UUID customerId, BigDecimal orderAmount) {
+/** The order amount is not part of the request: the server prices the order from the menu. */
+public record CreateOrderRequest(@NotEmpty List<@Valid @NotNull OrderItemRequest> orderItemList, @NotNull UUID customerId) {
 }

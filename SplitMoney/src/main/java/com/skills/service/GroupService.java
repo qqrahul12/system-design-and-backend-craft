@@ -6,81 +6,78 @@ import com.skills.model.User;
 import com.skills.repository.GroupRepository;
 import com.skills.repository.UserRepository;
 import com.skills.request.CreateGroupRequest;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.lang.NonNull;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
-import java.util.Optional;
 
 @Service
+@RequiredArgsConstructor
+@Transactional
 public class GroupService {
-    @Autowired
-    private final GroupRepository groupRepository;
 
-    @Autowired
+    private final GroupRepository groupRepository;
     private final UserRepository userRepository;
 
-    public GroupService(GroupRepository groupRepository, UserRepository userRepository) {
-        this.groupRepository = groupRepository;
-        this.userRepository = userRepository;
+    @Transactional(readOnly = true)
+    public List<GroupRecord> findAll(String callerId) {
+        return groupRepository.findAll().stream().map(group -> GroupRecord.forViewer(group, callerId)).toList();
     }
 
-    public List<GroupRecord> findAll() {
-        List<Group> groupList = groupRepository.findAll();
-        return groupList.stream().map(GroupRecord::fromGroup).toList();
+    @Transactional(readOnly = true)
+    public GroupRecord findById(String id, String callerId) {
+        return GroupRecord.forViewer(requireMembership(id, callerId), callerId);
     }
 
-    @Transactional
-    public Group save(@NonNull CreateGroupRequest groupRequest) {
-        Optional<User> user = userRepository.findById(groupRequest.creatorId());
-        if (user.isEmpty()) {
-            throw new IllegalArgumentException("User does not exist");
+    public GroupRecord create(CreateGroupRequest request, String callerId) {
+        User creator = requireUser(callerId);
+        Group group = groupRepository.save(new Group(request.name(), request.description(), creator));
+        group.addUser(creator);
+        return GroupRecord.forViewer(group, callerId);
+    }
+
+    public GroupRecord update(String id, CreateGroupRequest request, String callerId) {
+        Group group = requireCreator(id, callerId);
+        group.setName(request.name());
+        group.setDescription(request.description());
+        return GroupRecord.forViewer(group, callerId);
+    }
+
+    public void delete(String id, String callerId) {
+        Group group = requireCreator(id, callerId);
+        group.removeAllUsers();
+        groupRepository.delete(group);
+    }
+
+    public void joinWithCode(String code, String callerId) {
+        Group group = groupRepository.findGroupByCode(code)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No group has this code"));
+        group.addUser(requireUser(callerId));
+    }
+
+    Group requireMembership(String id, String callerId) {
+        Group group = groupRepository.findById(id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Group not found"));
+        if (!group.hasMember(callerId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You are not a member of this group");
         }
-        Group group = Group.fromGroupRequest(groupRequest);
-        group.setCreatedBy(user.get());
-        
-        // Save the group first
-        Group createdGroup = groupRepository.save(group);
-        
-        // Use the helper method to maintain both sides of the relationship
-        createdGroup.addUser(user.get());
-        
-        // Save once after establishing the relationship
-        return groupRepository.save(createdGroup);
+        return group;
     }
 
-    public GroupRecord findById(@NonNull String id) {
-        Group group = groupRepository.findGroupById(id);
-        return GroupRecord.fromGroup(group);
-    }
-
-    public void deleteById(@NonNull String id) {
-        groupRepository.deleteById(id);
-    }
-
-    public void joinGroupWithCode(@NonNull String code, @NonNull String userId) {
-        Optional<Group> groupOpt = groupRepository.findGroupByCode(code);
-        groupOpt.ifPresent(group -> addUserToGroup(group.getId(), userId));
-    }
-
-    @Transactional
-    public void addUserToGroup(@NonNull String groupId, @NonNull String userId) throws IllegalArgumentException {
-        Optional<Group> groupOpt = groupRepository.findById(groupId);
-        if (groupOpt.isEmpty()) {
-            throw new IllegalArgumentException("Group does not exist");
+    private Group requireCreator(String id, String callerId) {
+        Group group = requireMembership(id, callerId);
+        if (!group.getCreatedBy().getId().equals(callerId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only the creator can change this group");
         }
-        Optional<User> userOpt = userRepository.findById(userId);
-        if (userOpt.isEmpty()) {
-            throw new IllegalArgumentException("User does not exist");
-        }
-        
-        Group group = groupOpt.get();
-        User user = userOpt.get();
-        
-        group.addUser(user);
-        
-        groupRepository.save(group);
+        return group;
+    }
+
+    /** The session can outlive the account. */
+    private User requireUser(String id) {
+        return userRepository.findById(id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "User not logged in"));
     }
 }

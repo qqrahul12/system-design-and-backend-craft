@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import Link from 'next/link'
 import {
   Users,
@@ -37,7 +37,12 @@ import {
   SplitExpense,
   SplitBalanceSummary,
 } from '@/services/splitService'
-import { authService, UserPersona } from '@/services/authService'
+import { getErrorMessage } from '@/services/apiClient'
+import { notifyAuthChanged } from '@/services/authService'
+import { useAuth } from '@/hooks/useAuth'
+import { useCheckoutKey } from '@/hooks/useCheckoutKey'
+import { AlertBanner } from '@/components/ui/AlertToast'
+import { Modal } from '@/components/ui/Modal'
 import { rbacPolicyEngine, Permissions } from '@/services/rbacRegistry'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 
@@ -51,10 +56,11 @@ const QUICK_PRESETS = [
 const getUserDisplayName = (u: SplitUser) =>
   u.fullName || u.name || `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email
 
-const isSharePaid = (s: { paid?: boolean; isPaid?: boolean }) => Boolean(s.paid || s.isPaid)
-
 export default function SplitPage() {
-  const [currentUser, setCurrentUser] = useState<UserPersona | null>(null)
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
+  const userEmail = currentUser?.email
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const settleKey = useCheckoutKey(`split:${userEmail ?? ''}`)
   const [groups, setGroups] = useState<SplitGroup[]>([])
   const [users, setUsers] = useState<SplitUser[]>([])
   const [expenses, setExpenses] = useState<SplitExpense[]>([])
@@ -72,7 +78,6 @@ export default function SplitPage() {
   // New expense form state
   const [expenseName, setExpenseName] = useState('')
   const [expenseTotal, setExpenseTotal] = useState('')
-  const [selectedPayerId, setSelectedPayerId] = useState('')
   const [selectedMembers, setSelectedMembers] = useState<string[]>([])
   const [isCreatingExpense, setIsCreatingExpense] = useState(false)
 
@@ -82,80 +87,49 @@ export default function SplitPage() {
   const [groupMembers, setGroupMembers] = useState<string[]>([])
   const [isCreatingGroup, setIsCreatingGroup] = useState(false)
 
+  const activePatronId = users.find((u) => u.email?.toLowerCase() === userEmail?.toLowerCase())?.id ?? ''
+
   const showNotification = (msg: string) => {
     setNotice(msg)
     setTimeout(() => setNotice(null), 4000)
   }
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setIsLoading(true)
-    try {
-      const [fetchedUser, fetchedUsers, fetchedGroups, fetchedExpenses] = await Promise.all([
-        authService.getCurrentUser().catch(() => null),
-        splitService.getUsers().catch(() => []),
-        splitService.getGroups().catch(() => []),
-        splitService.getExpenses().catch(() => []),
-      ])
-
-      if (fetchedUser) {
-        setCurrentUser(fetchedUser)
-      }
-
-      const userList = fetchedUsers || []
-      setUsers(userList)
-
-      if (fetchedGroups) setGroups(fetchedGroups)
-      if (fetchedExpenses) setExpenses(fetchedExpenses)
-
-      // Find the active patron in the SplitUser registry by email or name
-      const activePatron = userList.find(
-        (u) =>
-          u.email?.toLowerCase() === fetchedUser?.email?.toLowerCase() ||
-          u.name?.toLowerCase() === fetchedUser?.fullName?.toLowerCase() ||
-          u.name?.toLowerCase() === fetchedUser?.roleDisplayName?.toLowerCase()
-      ) || null
-
-      const activePatronId = activePatron?.id || ''
-
-      if (activePatronId) {
-        setSelectedPayerId((prev) => (prev ? prev : activePatronId))
-        const fetchedBalances = await splitService.getBalances(activePatronId).catch(() => null)
-        if (fetchedBalances) {
-          setBalanceSummary(fetchedBalances)
+    const results = await Promise.allSettled([
+      splitService.getUsers().then((list) => {
+        setUsers(list)
+        // Start with only the caller selected, so nobody is billed by accident
+        const me = list.find((u) => u.email?.toLowerCase() === userEmail?.toLowerCase())
+        if (me) {
+          setSelectedMembers((prev) => (prev.length > 0 ? prev : [me.id]))
+          setGroupMembers((prev) => (prev.length > 0 ? prev : [me.id]))
         }
-      } else {
-        setBalanceSummary(null)
-      }
-
-      // Initialize selected members from dynamic user list if not already configured
-      const allUserIds = userList.map((u) => u.id)
-      setSelectedMembers((prev) => (prev.length > 0 ? prev : allUserIds))
-      setGroupMembers((prev) => (prev.length > 0 ? prev : allUserIds))
-    } catch (err) {
-      console.warn('Failed to load SplitMoney squad data:', err)
-    } finally {
-      setIsLoading(false)
-    }
-  }
+      }),
+      splitService.getGroups().then(setGroups),
+      splitService.getExpenses().then(setExpenses),
+      splitService.getBalances().then(setBalanceSummary),
+    ])
+    const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    setLoadError(failed ? getErrorMessage(failed.reason, 'Squad data could not be loaded') : null)
+    setIsLoading(false)
+  }, [userEmail])
 
   useEffect(() => {
-    loadData()
-  }, [])
+    if (userEmail) loadData()
+  }, [userEmail, loadData])
 
-  const handleSettle = async (expenseId: string, debtorUserId: string, method: string) => {
-    setIsSettling(`${expenseId}-${debtorUserId}`)
+  /** Pays the caller's own share; nobody can settle for a friend. */
+  const handleSettle = async (expenseId: string, method: 'WALLET' | 'CARD') => {
+    setIsSettling(expenseId)
     try {
-      await splitService.settleShare({
-        expenseId,
-        debtorUserId,
-        paymentMethod: method,
-      })
-      showNotification(
-        `🎉 Settled share via ${method === 'WALLET' ? 'CineCash Digital Wallet' : 'Stripe Card Gateway'}!`
-      )
+      await splitService.settleShare({ expenseId, paymentMethod: method }, settleKey.getKey(`${expenseId}:${method}`))
+      settleKey.renew()
+      showNotification(`🎉 Settled your share via ${method === 'WALLET' ? 'CineCash Digital Wallet' : 'card'}!`)
+      notifyAuthChanged()
       await loadData()
-    } catch {
-      showNotification('❌ Failed to settle share.')
+    } catch (err) {
+      showNotification(`❌ ${getErrorMessage(err, 'Your share could not be settled.')}`)
     } finally {
       setIsSettling(null)
     }
@@ -164,8 +138,8 @@ export default function SplitPage() {
   const handleCreateExpense = async (e: React.FormEvent) => {
     e.preventDefault()
     const amt = parseFloat(expenseTotal)
-    if (!expenseName || isNaN(amt) || amt <= 0 || selectedMembers.length === 0) {
-      showNotification('⚠️ Please enter an expense title, valid amount, and select at least one member.')
+    if (!expenseName || isNaN(amt) || amt <= 0 || !selectedMembers.some((id) => id !== activePatronId)) {
+      showNotification('⚠️ Please enter an expense title, valid amount, and select at least one friend.')
       return
     }
 
@@ -174,7 +148,6 @@ export default function SplitPage() {
       await splitService.createSplit({
         name: expenseName,
         totalAmount: amt,
-        paidByUserId: selectedPayerId,
         memberUserIds: selectedMembers,
         referenceType: 'CINEMA_OUTING',
       })
@@ -183,8 +156,8 @@ export default function SplitPage() {
       setExpenseName('')
       setExpenseTotal('')
       await loadData()
-    } catch {
-      showNotification('❌ Error creating group split expense.')
+    } catch (err) {
+      showNotification(`❌ ${getErrorMessage(err, 'The bill could not be split.')}`)
     } finally {
       setIsCreatingExpense(false)
     }
@@ -209,8 +182,8 @@ export default function SplitPage() {
       setGroupName('')
       setGroupDesc('')
       await loadData()
-    } catch {
-      showNotification('❌ Failed to create squad group.')
+    } catch (err) {
+      showNotification(`❌ ${getErrorMessage(err, 'The squad could not be created.')}`)
     } finally {
       setIsCreatingGroup(false)
     }
@@ -224,7 +197,7 @@ export default function SplitPage() {
       `👥 Shares (${exp.shares.length} members):`,
       ...exp.shares.map(
         (s) =>
-          `  • ${s.userName}: $${s.shareAmount.toFixed(2)} [${isSharePaid(s) ? 'PAID ✅' : 'PENDING ⏳'}]`
+          `  • ${s.userName}: $${s.shareAmount.toFixed(2)} [${s.isPaid ? 'PAID ✅' : 'PENDING ⏳'}]`
       ),
       `🎟️ Settle 1-click in CineMind via CineCash!`,
     ]
@@ -267,7 +240,7 @@ export default function SplitPage() {
         return false
       }
       // Status filter
-      const pendingCount = exp.shares.filter((s) => !isSharePaid(s) && s.userId !== exp.paidByUserId).length
+      const pendingCount = exp.shares.filter((s) => !s.isPaid && s.userId !== exp.paidByUserId).length
       if (statusFilter === 'PENDING' && pendingCount === 0) return false
       if (statusFilter === 'SETTLED' && pendingCount > 0) return false
 
@@ -284,28 +257,16 @@ export default function SplitPage() {
     })
   }, [expenses, selectedGroup, statusFilter, searchQuery])
 
-  const netBalance = balanceSummary?.netBalance ?? 0
-  const totalPaidForOthers = balanceSummary?.totalPaidForOthers ?? 0
-  const totalOwedToOthers = balanceSummary?.totalOwedToOthers ?? 0
+  const netBalance = balanceSummary?.netBalance ?? null
   const balancesWithFriends = balanceSummary?.balancesWithFriends ?? {}
 
-  const activePatronId = useMemo(() => {
-    const activePatron = users.find(
-      (u) =>
-        u.email?.toLowerCase() === currentUser?.email?.toLowerCase() ||
-        u.name?.toLowerCase() === currentUser?.fullName?.toLowerCase() ||
-        u.name?.toLowerCase() === currentUser?.roleDisplayName?.toLowerCase()
-    ) || null
-    return activePatron?.id || ''
-  }, [currentUser, users])
 
   const isAuthorized = Boolean(
     currentUser &&
-    currentUser.isAuthenticated &&
     rbacPolicyEngine.canAccessRoute(currentUser, '/split')
   )
 
-  if (!isAuthorized && !isLoading) {
+  if (!isAuthorized && !isLoadingAuth) {
     return (
       <RbacAccessShield
         title="SplitMoney Squad Access Required"
@@ -380,7 +341,7 @@ export default function SplitPage() {
           <div className="flex items-center gap-2.5 text-amber-300">
             <ShieldCheck className="h-4 w-4 text-amber-400 shrink-0" />
             <span>
-              <strong>Operations Staff Ledger View ({currentUser.roleDisplayName})</strong>: You are viewing consumer squad outing ledgers. Individual bill settlements are personal patron transactions.
+              <strong>Signed in as staff ({currentUser.roleDisplayName})</strong>: This page shows only the bills you take part in.
             </span>
           </div>
           <Link
@@ -392,6 +353,8 @@ export default function SplitPage() {
         </div>
       )}
 
+      {loadError && <AlertBanner type="error" title="SplitMoney" message={loadError} />}
+
       {/* Net Balance & Squad Summary Banner */}
       <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
         {/* Total Net Balance Card */}
@@ -402,28 +365,28 @@ export default function SplitPage() {
                 Net Squad Position
               </span>
               <span className="rounded-full bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-bold text-emerald-400">
-                {netBalance >= 0 ? 'In Credit' : 'In Debt'}
+                {netBalance === null ? 'Unknown' : netBalance >= 0 ? 'In Credit' : 'In Debt'}
               </span>
             </div>
             <div className="mt-2 flex items-baseline gap-2">
               <span
                 className={`text-3xl font-extrabold ${
-                  netBalance >= 0 ? 'text-emerald-400' : 'text-amber-400'
+                  netBalance === null || netBalance >= 0 ? 'text-emerald-400' : 'text-amber-400'
                 }`}
               >
-                {netBalance >= 0 ? `+$${netBalance.toFixed(2)}` : `-$${Math.abs(netBalance).toFixed(2)}`}
+                {netBalance === null ? '—' : netBalance >= 0 ? `+$${netBalance.toFixed(2)}` : `-$${Math.abs(netBalance).toFixed(2)}`}
               </span>
               <span className="text-xs font-semibold text-zinc-400">
-                {netBalance >= 0 ? 'You are owed in total' : 'You owe friends in total'}
+                {netBalance === null ? '' : netBalance >= 0 ? 'You are owed in total' : 'You owe friends in total'}
               </span>
             </div>
           </div>
           <div className="mt-4 pt-3 border-t border-zinc-800/80 flex items-center justify-between text-[11px]">
             <span className="text-emerald-400 font-semibold flex items-center gap-1">
-              <ArrowDownLeft className="h-3 w-3" /> Paid: ${totalPaidForOthers.toFixed(2)}
+              <ArrowDownLeft className="h-3 w-3" /> Paid: {balanceSummary ? `$${balanceSummary.totalPaidForOthers.toFixed(2)}` : '—'}
             </span>
             <span className="text-amber-400 font-semibold flex items-center gap-1">
-              <ArrowUpRight className="h-3 w-3" /> Owed: ${totalOwedToOthers.toFixed(2)}
+              <ArrowUpRight className="h-3 w-3" /> Owed: {balanceSummary ? `$${balanceSummary.totalOwedToOthers.toFixed(2)}` : '—'}
             </span>
           </div>
         </div>
@@ -547,21 +510,21 @@ export default function SplitPage() {
                         </span>
                       </div>
 
-                      {!settled && (
+                      {youOwe && (
                         <button
+                          disabled={isSettling !== null}
                           onClick={() => {
-                            const matchingExp = expenses.find((exp) =>
-                              exp.shares.some((s) => s.userId === u.id && !isSharePaid(s))
+                            const hostedBill = expenses.find(
+                              (exp) =>
+                                exp.paidByUserId === u.id &&
+                                exp.shares.some((s) => s.userId === activePatronId && !s.isPaid)
                             )
-                            if (matchingExp) {
-                              handleSettle(matchingExp.id, u.id, 'WALLET')
-                            } else {
-                              showNotification(`All pending direct tickets for ${displayName} are squared up.`)
-                            }
+                            if (hostedBill) handleSettle(hostedBill.id, 'WALLET')
+                            else showNotification(`No open bill hosted by ${displayName} was found.`)
                           }}
                           className="rounded-lg bg-indigo-600/20 border border-indigo-500/30 px-2.5 py-1 text-[10px] font-bold text-indigo-300 hover:bg-indigo-600/30 transition"
                         >
-                          {owesYou ? 'Request' : 'Settle'}
+                          Settle
                         </button>
                       )}
                     </div>
@@ -628,6 +591,7 @@ export default function SplitPage() {
           <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
           <input
             type="text"
+            aria-label="Search bills"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search bills by title, payer, or member (e.g. 'Dune', 'Marcus', 'Popcorn')..."
@@ -635,6 +599,7 @@ export default function SplitPage() {
           />
           {searchQuery && (
             <button
+              aria-label="Clear search"
               onClick={() => setSearchQuery('')}
               className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs text-zinc-500 hover:text-white"
             >
@@ -689,8 +654,11 @@ export default function SplitPage() {
           <div className="space-y-4">
             {filteredExpenses.map((exp) => {
               const pendingCount = exp.shares.filter(
-                (s) => !isSharePaid(s) && s.userId !== exp.paidByUserId
+                (s) => !s.isPaid && s.userId !== exp.paidByUserId
               ).length
+              const settledAmount = exp.shares
+                .filter((s) => s.isPaid || s.userId === exp.paidByUserId)
+                .reduce((sum, s) => sum + s.shareAmount, 0)
               const totalShares = exp.shares.length
               const paidShares = totalShares - pendingCount
               const settledPct = Math.round((paidShares / totalShares) * 100)
@@ -774,7 +742,7 @@ export default function SplitPage() {
                         Settlement Progress: {paidShares} of {totalShares} Shares Settled ({settledPct}%)
                       </span>
                       <span className="text-zinc-400 font-mono font-semibold">
-                        ${((exp.totalAmount * paidShares) / totalShares).toFixed(2)} / ${exp.totalAmount.toFixed(2)}
+                        ${settledAmount.toFixed(2)} / ${exp.totalAmount.toFixed(2)}
                       </span>
                     </div>
                     <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
@@ -794,8 +762,7 @@ export default function SplitPage() {
                     {exp.shares.map((share) => {
                       const isPayer = share.userId === exp.paidByUserId
                       const isMyShare = Boolean(activePatronId && share.userId === activePatronId)
-                      const settleKey = `${exp.id}-${share.userId}`
-                      const isCurrentlySettling = isSettling === settleKey
+                      const isCurrentlySettling = isSettling === exp.id
 
                       return (
                         <div
@@ -827,7 +794,7 @@ export default function SplitPage() {
                               <span className="flex items-center gap-1 rounded-lg bg-emerald-950/40 border border-emerald-500/20 px-2 py-1 text-[10px] font-bold text-emerald-400">
                                 <CheckCircle2 className="h-3 w-3" /> Host
                               </span>
-                            ) : isSharePaid(share) ? (
+                            ) : share.isPaid ? (
                               <span className="flex items-center gap-1 rounded-lg bg-emerald-950/40 border border-emerald-500/20 px-2 py-1 text-[10px] font-bold text-emerald-400">
                                 <CheckCircle2 className="h-3 w-3" /> Settled
                               </span>
@@ -835,7 +802,7 @@ export default function SplitPage() {
                               <div className="flex items-center gap-1">
                                 <button
                                   type="button"
-                                  onClick={() => handleSettle(exp.id, share.userId, 'WALLET')}
+                                  onClick={() => handleSettle(exp.id, 'WALLET')}
                                   disabled={isCurrentlySettling}
                                   className="flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500 transition active:scale-95 disabled:opacity-50 shadow-md shadow-emerald-600/20"
                                   title="Settle your share with CineCash Wallet"
@@ -844,7 +811,7 @@ export default function SplitPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleSettle(exp.id, share.userId, 'STRIPE_CARD')}
+                                  onClick={() => handleSettle(exp.id, 'CARD')}
                                   disabled={isCurrentlySettling}
                                   className="flex items-center gap-1 rounded-lg bg-indigo-600/30 border border-indigo-500/40 px-2 py-1 text-[10px] font-bold text-indigo-200 hover:bg-indigo-600/50 transition active:scale-95 disabled:opacity-50"
                                   title="Settle with Stripe Card"
@@ -871,8 +838,12 @@ export default function SplitPage() {
 
       {/* Create Split Expense Modal */}
       {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in">
-          <div className="relative w-full max-w-xl rounded-3xl border border-indigo-500/30 bg-[#121214] p-7 shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto">
+        <Modal
+          label="Split a cinema bill"
+          onClose={() => setIsCreateModalOpen(false)}
+          overlayClassName="bg-black/85 backdrop-blur-md animate-fade-in"
+          className="relative w-full max-w-xl rounded-3xl border border-indigo-500/30 bg-[#121214] p-7 shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto"
+        >
             <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600/20 text-indigo-400 border border-indigo-500/30">
@@ -886,6 +857,7 @@ export default function SplitPage() {
                 </div>
               </div>
               <button
+                aria-label="Close"
                 onClick={() => setIsCreateModalOpen(false)}
                 className="text-zinc-400 hover:text-white p-1 rounded-lg"
               >
@@ -921,10 +893,11 @@ export default function SplitPage() {
 
             <form onSubmit={handleCreateExpense} className="space-y-4">
               <div>
-                <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
+                <label htmlFor="split-outing-expense-description" className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
                   Outing / Expense Description
                 </label>
                 <input
+                  id="split-outing-expense-description"
                   type="text"
                   required
                   placeholder="e.g. Dune: Part Two 70mm IMAX + Truffle Popcorn"
@@ -935,10 +908,11 @@ export default function SplitPage() {
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
+                <label htmlFor="split-total-bill-amount" className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
                   Total Bill Amount ($)
                 </label>
                 <input
+                  id="split-total-bill-amount"
                   type="number"
                   step="0.01"
                   required
@@ -949,27 +923,14 @@ export default function SplitPage() {
                 />
               </div>
 
-              <div>
-                <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
-                  Paid In Full By
-                </label>
-                <select
-                  value={selectedPayerId}
-                  onChange={(e) => setSelectedPayerId(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
-                >
-                  {users.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {getUserDisplayName(u)} ({u.email})
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <p className="text-[11px] text-zinc-400">
+                You paid this bill in full. Each member you select owes you their share.
+              </p>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-2">
+                <p className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-2">
                   Select Squad Members to Split With ({selectedMembers.length} selected)
-                </label>
+                </p>
                 <div className="grid grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
                   {users.map((u) => {
                     const isChecked = selectedMembers.includes(u.id)
@@ -977,6 +938,7 @@ export default function SplitPage() {
                     return (
                       <button
                         type="button"
+                        aria-pressed={isChecked}
                         key={u.id}
                         onClick={() => toggleMemberSelection(u.id)}
                         className={`flex items-center justify-between p-2.5 rounded-xl border text-left text-xs font-semibold transition ${
@@ -1036,14 +998,17 @@ export default function SplitPage() {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Create Squad Group Modal */}
       {isCreateGroupModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in">
-          <div className="relative w-full max-w-md rounded-3xl border border-indigo-500/30 bg-[#121214] p-7 shadow-2xl space-y-6">
+        <Modal
+          label="Create movie squad"
+          onClose={() => setIsCreateGroupModalOpen(false)}
+          overlayClassName="bg-black/85 backdrop-blur-md animate-fade-in"
+          className="relative w-full max-w-md rounded-3xl border border-indigo-500/30 bg-[#121214] p-7 shadow-2xl space-y-6"
+        >
             <div className="flex items-center justify-between border-b border-zinc-800 pb-4">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600/20 text-indigo-400 border border-indigo-500/30">
@@ -1057,6 +1022,7 @@ export default function SplitPage() {
                 </div>
               </div>
               <button
+                aria-label="Close"
                 onClick={() => setIsCreateGroupModalOpen(false)}
                 className="text-zinc-400 hover:text-white p-1 rounded-lg"
               >
@@ -1066,10 +1032,11 @@ export default function SplitPage() {
 
             <form onSubmit={handleCreateGroup} className="space-y-4">
               <div>
-                <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
+                <label htmlFor="split-squad-name" className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
                   Squad Name
                 </label>
                 <input
+                  id="split-squad-name"
                   type="text"
                   required
                   placeholder="e.g. Nolan 70mm Fanatics or Late Night Crew"
@@ -1080,10 +1047,11 @@ export default function SplitPage() {
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
+                <label htmlFor="split-description" className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-1">
                   Description
                 </label>
                 <input
+                  id="split-description"
                   type="text"
                   placeholder="e.g. Weekend screenings and gourmet concessions"
                   value={groupDesc}
@@ -1093,9 +1061,9 @@ export default function SplitPage() {
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-2">
+                <p className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block mb-2">
                   Select Initial Members ({groupMembers.length} selected)
-                </label>
+                </p>
                 <div className="grid grid-cols-2 gap-2 max-h-44 overflow-y-auto pr-1">
                   {users.map((u) => {
                     const isChecked = groupMembers.includes(u.id)
@@ -1103,6 +1071,7 @@ export default function SplitPage() {
                     return (
                       <button
                         type="button"
+                        aria-pressed={isChecked}
                         key={u.id}
                         onClick={() => toggleGroupMemberSelection(u.id)}
                         className={`flex items-center justify-between p-2.5 rounded-xl border text-left text-xs font-semibold transition ${
@@ -1138,8 +1107,7 @@ export default function SplitPage() {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   )

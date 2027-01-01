@@ -22,7 +22,7 @@ export default function LoginForm() {
             } else {
                 setMessage(res.message || "Login failed");
             }
-        } catch (err) {
+        } catch {
             setMessage("An error occurred. Please try again.");
         } finally {
             setLoading(false);

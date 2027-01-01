@@ -16,7 +16,7 @@ public class TourPackageService {
 
     public TourPackage createTourPackage(String code, String name) {
         return tourPackageRepository.findById(code)
-                .orElse(tourPackageRepository.save(new TourPackage(code, name)));
+                .orElseGet(() -> tourPackageRepository.save(new TourPackage(code, name)));
     }
 
     public List<TourPackage> lookupAll() {

@@ -39,12 +39,10 @@ public class TextBasedInterface implements UserInterface {
                     break;
                 default:
                     System.out.println("Invalid input. Please enter a valid choice");
-                    scanner.close();
                     start();
             }
         } catch (NoSuchElementException e) {
-            System.out.println("Invalid input. Please enter a valid choice");
-            start();
+            System.out.println("No more input. Exiting the file manager");
         }
     }
 

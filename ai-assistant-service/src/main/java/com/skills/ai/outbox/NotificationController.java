@@ -1,6 +1,7 @@
 package com.skills.ai.outbox;
 
 import com.skills.ai.auth.AuthService;
+import com.skills.ai.web.LiveStreams;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -8,7 +9,6 @@ import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
-import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -42,21 +42,10 @@ public class NotificationController {
 
     @GetMapping(value = "/api/v1/notifications/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<NotificationMessage>> streamNotifications() {
+        // Signed-out visitors get a quiet stream: the page header opens it for everyone.
         AuthService.UserProfile user = authService.getCurrentUser();
-        if (user == null || !user.isAuthenticated()) {
-            return Flux.interval(Duration.ofSeconds(15))
-                    .map(tick -> ServerSentEvent.<NotificationMessage>builder().comment("heartbeat").build());
-        }
-        String targetUserId = user.userId();
-        Flux<ServerSentEvent<NotificationMessage>> events = outboxService.getNotificationStream()
-                .filter(msg -> targetUserId.equals(msg.userId()))
-                .map(msg -> ServerSentEvent.<NotificationMessage>builder()
-                        .event("notification")
-                        .data(msg)
-                        .build());
-        Flux<ServerSentEvent<NotificationMessage>> heartbeat = Flux.interval(Duration.ofSeconds(15))
-                .map(tick -> ServerSentEvent.<NotificationMessage>builder().comment("heartbeat").build());
-        return Flux.merge(events, heartbeat);
+        return LiveStreams.sse("notification", outboxService.getNotificationStream()
+                .filter(n -> user.isAuthenticated() && user.userId().equals(n.userId())));
     }
 
     @GetMapping("/api/v1/outbox/events")

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import {
@@ -15,7 +15,8 @@ import {
   UserCheck,
   Loader2,
 } from 'lucide-react'
-import { authService, UserPersona, validateLoginInput, validateRegisterInput } from '@/services/authService'
+import { authService, getErrorMessage, MIN_PASSWORD_LENGTH, validateLoginInput, validateRegisterInput } from '@/services'
+import { safeRedirectPath } from '@/lib/safeRedirect'
 import { rbacPolicyEngine, Permissions } from '@/services/rbacRegistry'
 
 // ---------------------------------------------------------------------------
@@ -41,18 +42,6 @@ export default function LoginPage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [statusType, setStatusType] = useState<'success' | 'error'>('success')
 
-  // Personas loaded from API — no hardcoded arrays
-  const [personas, setPersonas] = useState<UserPersona[]>([])
-  const [personasLoading, setPersonasLoading] = useState(true)
-
-  useEffect(() => {
-    authService
-      .getPersonas()
-      .then(setPersonas)
-      .catch(() => setPersonas([]))
-      .finally(() => setPersonasLoading(false))
-  }, [])
-
   // -------------------------------------------------------------------------
   // Field-level blur validators
   // -------------------------------------------------------------------------
@@ -62,7 +51,10 @@ export default function LoginPage() {
       setFieldErrors((prev) => ({ ...prev, email: errs.find((e) => e.field === 'email')?.message }))
     }
     if (field === 'password') {
-      const errs = validateLoginInput('a@b.co', password)
+      const errs =
+        activeTab === 'register'
+          ? validateRegisterInput('Any Name', 'a@b.co', password)
+          : validateLoginInput('a@b.co', password)
       setFieldErrors((prev) => ({ ...prev, password: errs.find((e) => e.field === 'password')?.message }))
     }
     if (field === 'fullName') {
@@ -74,22 +66,15 @@ export default function LoginPage() {
   }
 
   // -------------------------------------------------------------------------
-  // Login handler (manual form + 1-click persona)
+  // Sign-in and registration
   // -------------------------------------------------------------------------
-  const handleLogin = async (e?: React.FormEvent, quickPersonaEmail?: string, quickPersonaRole?: string) => {
-    if (e) e.preventDefault()
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const isRegistering = activeTab === 'register'
 
-    const targetEmail = quickPersonaEmail ?? email
-    const targetRole  = quickPersonaRole  ?? ''
-
-    // Skip password validation for 1-click persona buttons (they are pre-trusted demo accounts)
-    const isQuickLogin = Boolean(quickPersonaEmail)
-
-    const errors = isQuickLogin
-      ? [] // 1-click persona bypasses password — it authenticates by known email+role
-      : activeTab === 'register'
-        ? validateRegisterInput(fullName, targetEmail, password)
-        : validateLoginInput(targetEmail, password)
+    const errors = isRegistering
+      ? validateRegisterInput(fullName, email, password)
+      : validateLoginInput(email, password)
 
     if (errors.length > 0) {
       const mapped: FieldErrors = {}
@@ -105,16 +90,16 @@ export default function LoginPage() {
     setStatusMsg(null)
 
     try {
-      const user = await authService.login(
-        targetEmail,
-        isQuickLogin ? targetRole : undefined,
-        fullName || undefined,
-        isQuickLogin ? undefined : password
-      )
+      const user = isRegistering
+        ? await authService.register(fullName, email, password)
+        : await authService.login(email, password)
       setStatusType('success')
       setStatusMsg(`Welcome, ${user.fullName || user.name || 'Patron'}! Redirecting...`)
+      const redirectTo = safeRedirectPath(new URLSearchParams(window.location.search).get('redirect'))
       setTimeout(() => {
-        if (rbacPolicyEngine.hasPermission(user, Permissions.ADMIN_ACCESS)) {
+        if (redirectTo) {
+          router.push(redirectTo)
+        } else if (rbacPolicyEngine.hasPermission(user, Permissions.ADMIN_ACCESS)) {
           router.push('/admin')
         } else if (rbacPolicyEngine.hasPermission(user, Permissions.MANAGE_THEATRE)) {
           router.push('/manager')
@@ -124,9 +109,9 @@ export default function LoginPage() {
           router.push('/booking')
         }
       }, 600)
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatusType('error')
-      setStatusMsg(err?.response?.data?.message || err?.message || 'Invalid email or password. Please verify your credentials.')
+      setStatusMsg(getErrorMessage(err, isRegistering ? 'Your account could not be created.' : 'Invalid email or password.'))
     } finally {
       setLoading(false)
     }
@@ -221,15 +206,16 @@ export default function LoginPage() {
             </div>
           )}
 
-          <form onSubmit={(e) => handleLogin(e)} className="space-y-4" noValidate>
+          <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             {activeTab === 'register' && (
               <div>
-                <label className="block text-xs font-medium text-[#aaa] mb-1.5">
+                <label htmlFor="login-full-name" className="block text-xs font-medium text-[#aaa] mb-1.5">
                   Full Name
                 </label>
                 <div className="relative">
                   <UserCheck className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#555]" />
                   <input
+                    id="login-full-name"
                     type="text"
                     value={fullName}
                     onChange={(e) => { setFullName(e.target.value); setFieldErrors((prev) => ({ ...prev, fullName: undefined })) }}
@@ -248,12 +234,13 @@ export default function LoginPage() {
             )}
 
             <div>
-              <label className="block text-xs font-medium text-[#aaa] mb-1.5">
+              <label htmlFor="login-email-address" className="block text-xs font-medium text-[#aaa] mb-1.5">
                 Email Address
               </label>
               <div className="relative">
                 <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#555]" />
                 <input
+                  id="login-email-address"
                   type="email"
                   value={email}
                   onChange={(e) => { setEmail(e.target.value); setFieldErrors((prev) => ({ ...prev, email: undefined })) }}
@@ -272,19 +259,20 @@ export default function LoginPage() {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-[#aaa] mb-1.5">
+              <label htmlFor="login-password" className="block text-xs font-medium text-[#aaa] mb-1.5">
                 Password
               </label>
               <div className="relative">
                 <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#555]" />
                 <input
+                  id="login-password"
                   type="password"
                   value={password}
                   onChange={(e) => { setPassword(e.target.value); setFieldErrors((prev) => ({ ...prev, password: undefined })) }}
                   onBlur={() => validateFieldOnBlur('password')}
                   autoComplete={activeTab === 'register' ? 'new-password' : 'current-password'}
                   className={inputClass('password')}
-                  placeholder="••••••••••••"
+                  placeholder={activeTab === 'register' ? `At least ${MIN_PASSWORD_LENGTH} characters` : '••••••••••••'}
                 />
               </div>
               {fieldErrors.password && (
@@ -292,17 +280,6 @@ export default function LoginPage() {
                   <AlertCircle className="h-3 w-3 shrink-0" />{fieldErrors.password}
                 </p>
               )}
-            </div>
-
-            <div className="flex items-center justify-between text-xs text-[#888] pt-1">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  defaultChecked
-                  className="rounded bg-[#222] border-[#444] text-purple-600 focus:ring-0"
-                />
-                <span>Remember session</span>
-              </label>
             </div>
 
             <button
@@ -313,11 +290,11 @@ export default function LoginPage() {
               {loading ? (
                 <>
                   <RefreshCw className="h-4 w-4 animate-spin" />
-                  Authenticating...
+                  {activeTab === 'signin' ? 'Signing in...' : 'Creating account...'}
                 </>
               ) : (
                 <>
-                  <span>{activeTab === 'signin' ? 'Sign In' : 'Create VIP Account'}</span>
+                  <span>{activeTab === 'signin' ? 'Sign In' : 'Create Account'}</span>
                   <ArrowRight className="h-4 w-4" />
                 </>
               )}

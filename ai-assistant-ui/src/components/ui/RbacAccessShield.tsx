@@ -3,7 +3,9 @@
 import React, { useState, useEffect, ReactNode } from 'react'
 import Link from 'next/link'
 import { Lock, ShieldCheck, Key, User, Loader2 } from 'lucide-react'
-import { authService, UserPersona } from '@/services/authService'
+import { AUTH_CHANGED_EVENT, authService, type UserPersona } from '@/services/authService'
+import { getErrorMessage } from '@/services/apiClient'
+import { useDemoPersonas } from '@/hooks/useAuth'
 import { rbacPolicyEngine } from '@/services/rbacRegistry'
 
 export interface RbacAccessShieldProps {
@@ -68,6 +70,8 @@ export function RbacAccessShield({
   const [internalUser, setInternalUser] = useState<UserPersona | null>(propUser ?? null)
   const [isLoadingAuth, setIsLoadingAuth] = useState<boolean>(propUser === undefined)
   const [isSwitching, setIsSwitching] = useState<boolean>(false)
+  const [switchError, setSwitchError] = useState<string | null>(null)
+  const { enabled: canSwitchPersona } = useDemoPersonas()
 
   // Determine allowed roles
   const targetRoles = requiredRoles || (requiredRole ? [requiredRole] : [])
@@ -103,13 +107,13 @@ export function RbacAccessShield({
     }
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('cinemind-auth-changed', handleAuthChange)
+      window.addEventListener(AUTH_CHANGED_EVENT, handleAuthChange)
     }
 
     return () => {
       isMounted = false
       if (typeof window !== 'undefined') {
-        window.removeEventListener('cinemind-auth-changed', handleAuthChange)
+        window.removeEventListener(AUTH_CHANGED_EVENT, handleAuthChange)
       }
     }
   }, [propUser])
@@ -132,9 +136,10 @@ export function RbacAccessShield({
   const isAuthorized =
     (!requiresAuth || isAuthenticated) && hasRoleMatch && hasPermissionMatch
 
-  // Quick 1-click role switcher
+  // Demo mode only
   const handleSwitch = async (roleName: string) => {
     setIsSwitching(true)
+    setSwitchError(null)
     try {
       const switched = await authService.switchRole(roleName)
       setInternalUser(switched)
@@ -143,7 +148,8 @@ export function RbacAccessShield({
       } else if (typeof window !== 'undefined') {
         window.location.reload()
       }
-    } catch {
+    } catch (err) {
+      setSwitchError(getErrorMessage(err, 'Could not switch persona'))
     } finally {
       setIsSwitching(false)
     }
@@ -171,7 +177,7 @@ export function RbacAccessShield({
     return <>{fallback}</>
   }
 
-  // 4. Default: Render the Shield banner with 1-click elevation buttons
+  // 4. Default: Render the Shield banner
   const activeRoleDisplay = user?.roleDisplayName || user?.role || 'Guest (Not Signed In)'
   const requiredRolesDisplay = targetRoles.length > 0 ? targetRoles.join(' or ') : 'Authenticated Session'
 
@@ -215,13 +221,13 @@ export function RbacAccessShield({
           <div className="flex items-center justify-between text-xs">
             <span className="text-zinc-500">Required Clearance:</span>
             <span className="font-mono text-purple-400 font-bold">
-              {targetRoles.length > 0 ? targetRoles.join(' / ') : requiredPermission || 'AUTHENTICATED'}
+              {targetRoles.length > 0 ? targetRoles.join(' / ') : requiredPermission || requiredPermissions?.join(' / ') || 'AUTHENTICATED'}
             </span>
           </div>
         </div>
 
         <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
-          {targetRoles.map((role) => (
+          {canSwitchPersona && targetRoles.map((role) => (
             <button
               key={role}
               onClick={() => handleSwitch(role)}
@@ -242,9 +248,10 @@ export function RbacAccessShield({
             className="flex items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 px-5 py-2.5 text-xs font-semibold text-zinc-200 transition"
           >
             <User className="h-4 w-4" />
-            Sign In / Persona Hub
+            Sign In
           </Link>
         </div>
+        {switchError && <p role="alert" className="text-xs text-red-400">{switchError}</p>}
       </div>
     </div>
   )

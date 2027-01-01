@@ -5,7 +5,7 @@ import { notificationService, type NotificationMessage } from '@/services'
 
 /**
  * Custom Hook subscribing to RBAC-scoped user notifications via WebFlux SSE.
- * Enforces Observer & Teardown hygiene (closes EventSource on unmount or sign-out).
+ * Enforces Observer & Teardown hygiene (closes the stream on unmount or sign-out).
  */
 export function useNotificationStream(isAuthenticated: boolean) {
   const [notifications, setNotifications] = useState<NotificationMessage[]>([])
@@ -33,7 +33,8 @@ export function useNotificationStream(isAuthenticated: boolean) {
 
     refresh()
 
-    const es = new EventSource(notificationService.getStreamUrl())
+    const es = notificationService.openStream()
+    es.onresume = refresh
     es.addEventListener('notification', (event: MessageEvent) => {
       try {
         const msg: NotificationMessage = JSON.parse(event.data)

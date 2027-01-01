@@ -11,6 +11,6 @@ import java.util.UUID;
 
 public interface MenuRepository extends JpaRepository<MenuItem, UUID> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT m FROM MenuItem m WHERE m.id = :id")
+    @Query("SELECT m FROM MenuItem m WHERE m.menuItemId = :id")
     Optional<MenuItem> findByIdForUpdate(UUID id);
 }

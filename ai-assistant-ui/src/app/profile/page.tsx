@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import Link from 'next/link'
 import {
   User,
@@ -37,21 +37,27 @@ import {
 } from 'lucide-react'
 import {
   authService,
-  UserPersona,
   walletService,
   WalletSummary,
-  WalletTransaction,
   ticketService,
   Ticket as PassTicket,
   concessionsService,
   ConcessionOrder,
+  formatCurrency,
+  getErrorMessage,
+  isCreditTransaction,
   splitService,
   SplitExpense,
 } from '@/services'
+import { useAuth, useDemoPersonas } from '@/hooks/useAuth'
+import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
+import { AlertBanner } from '@/components/ui/AlertToast'
 
 export default function ProfilePage() {
-  const [currentUser, setCurrentUser] = useState<UserPersona | null>(null)
-  const [personas, setPersonas] = useState<UserPersona[]>([])
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
+  const { enabled: canSwitchPersona, personas } = useDemoPersonas()
+  const userEmail = currentUser?.email
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [walletSummary, setWalletSummary] = useState<WalletSummary | null>(null)
   const [tickets, setTickets] = useState<PassTicket[]>([])
   const [concessionsOrders, setConcessionsOrders] = useState<ConcessionOrder[]>([])
@@ -69,87 +75,42 @@ export default function ProfilePage() {
     setTimeout(() => setToastMessage(null), 3500)
   }
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setLoading(true)
-    try {
-      const [userRes, personasRes, walletRes, ticketsRes, ordersRes, expensesRes] =
-        await Promise.allSettled([
-          authService.getCurrentUser(),
-          authService.getPersonas(),
-          walletService.getWalletSummary(),
-          ticketService.getTickets(),
-          concessionsService.getOrders(),
-          splitService.getExpenses(),
-        ])
-
-      if (userRes.status === 'fulfilled' && userRes.value) {
-        setCurrentUser(userRes.value)
-      }
-      if (personasRes.status === 'fulfilled' && Array.isArray(personasRes.value)) {
-        setPersonas(personasRes.value)
-      }
-      if (walletRes.status === 'fulfilled' && walletRes.value) {
-        setWalletSummary(walletRes.value)
-      }
-      if (ticketsRes.status === 'fulfilled' && Array.isArray(ticketsRes.value)) {
-        setTickets(ticketsRes.value)
-      }
-      if (ordersRes.status === 'fulfilled' && Array.isArray(ordersRes.value)) {
-        setConcessionsOrders(ordersRes.value)
-      }
-      if (expensesRes.status === 'fulfilled' && Array.isArray(expensesRes.value)) {
-        setSplitExpenses(expensesRes.value)
-      }
-    } catch {
-      // Fallback
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    loadData()
+    const results = await Promise.allSettled([
+      walletService.getWalletSummary().then(setWalletSummary),
+      ticketService.getTickets().then(setTickets),
+      concessionsService.getOrders().then(setConcessionsOrders),
+      splitService.getExpenses().then(setSplitExpenses),
+    ])
+    const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    setLoadError(failed ? getErrorMessage(failed.reason, 'Some records could not be loaded') : null)
+    setLoading(false)
   }, [])
+
+  // Every list is the signed-in user's own data, so it reloads when the account changes
+  useEffect(() => {
+    setWalletSummary(null)
+    setTickets([])
+    setConcessionsOrders([])
+    setSplitExpenses([])
+    if (userEmail) loadData()
+  }, [userEmail, loadData])
 
   const handleSwitchPersona = async (role: string) => {
     setSwitchingRole(role)
     try {
       const updated = await authService.switchRole(role)
-      setCurrentUser(updated)
-      showToast(`Switched active persona to ${updated.name} (${updated.role})`)
-      window.dispatchEvent(new Event('cinemind-auth-changed'))
-      await loadData()
-    } catch {
-      showToast('Error switching persona.')
+      showToast(`Switched active persona to ${updated.fullName || updated.name} (${updated.role})`)
+    } catch (err) {
+      showToast(getErrorMessage(err, 'Could not switch persona'))
     } finally {
       setSwitchingRole(null)
     }
   }
 
-  const isStaff = Boolean(
-    currentUser && ['EXECUTIVE_ADMIN', 'CINEMA_MANAGER', 'AUDITORIUM_USHER'].includes(currentUser.role)
-  )
-
-  // Scope SplitMoney expenses strictly to those where current user participated
-  const userScopedExpenses = (splitExpenses || []).filter((e) => {
-    if (isStaff) return true
-    const uName = currentUser?.name?.toLowerCase() || ''
-    const uId = currentUser?.userId || ''
-    return (
-      (uId && e.paidByUserId === uId) ||
-      (uName && e.paidByUserName?.toLowerCase() === uName) ||
-      e.shares?.some((s) => (uId && s.userId === uId) || (uName && s.userName?.toLowerCase() === uName))
-    )
-  })
-
-  // Scope Tickets to personal bookings if patron, or circuit overview if manager
-  const userScopedTickets = isStaff ? tickets : tickets.slice(0, 5)
-
-  // Scope Concessions orders to personal orders if patron
-  const userScopedOrders = isStaff ? concessionsOrders : concessionsOrders.slice(0, 4)
-
   // Filtered Histories based on search
-  const filteredTickets = userScopedTickets.filter((t) => {
+  const filteredTickets = tickets.filter((t) => {
     if (!historySearch.trim()) return true
     const q = historySearch.toLowerCase()
     return (
@@ -160,14 +121,14 @@ export default function ProfilePage() {
     )
   })
 
-  const filteredOrders = userScopedOrders.filter((o) => {
+  const filteredOrders = concessionsOrders.filter((o) => {
     if (!historySearch.trim()) return true
     const q = historySearch.toLowerCase()
     return (
       o.orderId.toLowerCase().includes(q) ||
       (o.deliverySeat && o.deliverySeat.toLowerCase().includes(q)) ||
       (o.status && o.status.toLowerCase().includes(q)) ||
-      o.items?.some((i) => i.name.toLowerCase().includes(q))
+      o.items?.some((i) => i.name?.toLowerCase().includes(q))
     )
   })
 
@@ -181,7 +142,7 @@ export default function ProfilePage() {
     )
   })
 
-  const filteredExpenses = userScopedExpenses.filter((e) => {
+  const filteredExpenses = splitExpenses.filter((e) => {
     if (!historySearch.trim()) return true
     const q = historySearch.toLowerCase()
     return (
@@ -191,7 +152,12 @@ export default function ProfilePage() {
     )
   })
 
-  const walletBalance = walletSummary?.balance ?? 0.0
+  const displayName = currentUser?.fullName || currentUser?.name
+  const money = (amount: number) => formatCurrency(amount, walletSummary?.currency)
+
+  if (!currentUser && !isLoadingAuth) {
+    return <RbacAccessShield title="Sign In to View Your Profile" currentUser={null} description="Your passes, orders, wallet and squad splits appear here once you are signed in." />
+  }
 
   return (
     <div className="min-h-screen bg-[#0d0d0d] text-white p-6 md:p-10 space-y-8 pb-20">
@@ -215,12 +181,10 @@ export default function ProfilePage() {
             </span>
           </div>
           <h1 className="text-3xl font-extrabold tracking-tight text-white mt-1">
-            {currentUser?.name ? `${currentUser.name} • Account & Activity` : 'User Profile & Order History'}
+            {displayName ? `${displayName} • Account & Activity` : 'User Profile & Order History'}
           </h1>
           <p className="text-sm text-[#888] mt-1">
-            {isStaff
-              ? 'Circuit operational audit across bookings, culinary orders, CineCash ledgers, and staff permissions.'
-              : 'Unified personal pass records, gourmet F&B delivery orders, CineCash transaction ledgers, and squad bill splits.'}
+            Unified personal pass records, gourmet F&B delivery orders, CineCash transaction ledgers, and squad bill splits.
           </p>
         </div>
 
@@ -250,6 +214,8 @@ export default function ProfilePage() {
         </div>
       </div>
 
+      {loadError && <AlertBanner type="error" title="Profile" message={loadError} />}
+
       {/* Main Grid: User Identity Card & Quick Metrics */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Left: User Identity Card */}
@@ -260,10 +226,10 @@ export default function ProfilePage() {
             <div className="relative">
               <img
                 src={
-                  currentUser?.avatar ||
+                  currentUser?.avatarUrl ||
                   'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&auto=format&fit=crop'
                 }
-                alt={currentUser?.name || 'User'}
+                alt={displayName || 'User'}
                 className="w-24 h-24 rounded-2xl object-cover border-2 border-purple-500/50 shadow-lg"
               />
               <span className="absolute -bottom-1 -right-1 flex h-4 w-4">
@@ -275,11 +241,11 @@ export default function ProfilePage() {
             <div className="flex-1 space-y-1.5">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-2xl font-bold text-white tracking-tight">
-                  {currentUser?.name || 'Patron'}
+                  {displayName || 'Patron'}
                 </h2>
                 <span className="inline-flex items-center gap-1 rounded-full bg-purple-500/15 border border-purple-500/30 px-2.5 py-0.5 text-xs font-bold text-purple-300">
                   <Crown className="h-3 w-3 text-amber-400" />
-                  {currentUser?.badge || currentUser?.role || 'Guest'}
+                  {currentUser?.roleDisplayName || currentUser?.role || 'Guest'}
                 </span>
               </div>
 
@@ -288,7 +254,7 @@ export default function ProfilePage() {
               <div className="flex flex-wrap gap-4 pt-2 text-xs text-[#aaa]">
                 <div>
                   <span className="text-[#666] block text-[10px] uppercase font-mono">Tier</span>
-                  <span className="font-semibold text-white">{currentUser?.tier || 'General'}</span>
+                  <span className="font-semibold text-white">{currentUser?.membershipTier || 'General'}</span>
                 </div>
                 <div className="border-l border-[#333] pl-4">
                   <span className="text-[#666] block text-[10px] uppercase font-mono">Role Key</span>
@@ -316,10 +282,10 @@ export default function ProfilePage() {
             >
               <div className="flex items-center gap-2 text-purple-400 mb-1">
                 <Ticket className="h-4 w-4" />
-                <span className="text-xs font-semibold">{isStaff ? 'Circuit Passes' : 'My Passes'}</span>
+                <span className="text-xs font-semibold">My Passes</span>
               </div>
               <div className="text-lg font-bold text-white font-mono">{filteredTickets.length}</div>
-              <span className="text-[10px] text-[#777]">{isStaff ? 'Circuit passes issued' : 'Personal movie passes'}</span>
+              <span className="text-[10px] text-[#777]">Personal movie passes</span>
             </button>
 
             <button
@@ -332,10 +298,10 @@ export default function ProfilePage() {
             >
               <div className="flex items-center gap-2 text-amber-400 mb-1">
                 <UtensilsCrossed className="h-4 w-4" />
-                <span className="text-xs font-semibold">{isStaff ? 'Circuit F&B' : 'My F&B Orders'}</span>
+                <span className="text-xs font-semibold">My F&B Orders</span>
               </div>
               <div className="text-lg font-bold text-white font-mono">{filteredOrders.length}</div>
-              <span className="text-[10px] text-[#777]">{isStaff ? 'Circuit orders placed' : 'Personal culinary orders'}</span>
+              <span className="text-[10px] text-[#777]">Personal culinary orders</span>
             </button>
 
             <button
@@ -348,9 +314,9 @@ export default function ProfilePage() {
             >
               <div className="flex items-center gap-2 text-emerald-400 mb-1">
                 <Wallet className="h-4 w-4" />
-                <span className="text-xs font-semibold">{isStaff ? 'Staff CineCash' : 'CineCash'}</span>
+                <span className="text-xs font-semibold">CineCash</span>
               </div>
-              <div className="text-lg font-bold text-emerald-400 font-mono">${walletBalance.toFixed(2)}</div>
+              <div className="text-lg font-bold text-emerald-400 font-mono">{walletSummary ? money(walletSummary.balance) : '—'}</div>
               <span className="text-[10px] text-[#777]">Stored balance</span>
             </button>
 
@@ -364,10 +330,10 @@ export default function ProfilePage() {
             >
               <div className="flex items-center gap-2 text-indigo-400 mb-1">
                 <Users className="h-4 w-4" />
-                <span className="text-xs font-semibold">{isStaff ? 'Circuit Splits' : 'My Squad Splits'}</span>
+                <span className="text-xs font-semibold">My Squad Splits</span>
               </div>
               <div className="text-lg font-bold text-indigo-300 font-mono">{filteredExpenses.length}</div>
-              <span className="text-[10px] text-[#777]">{isStaff ? 'Circuit squad splits' : 'My squad outings'}</span>
+              <span className="text-[10px] text-[#777]">My squad outings</span>
             </button>
           </div>
         </div>
@@ -380,34 +346,25 @@ export default function ProfilePage() {
               <h3 className="text-sm font-bold uppercase tracking-wider text-white">Active RBAC Security</h3>
             </div>
             <p className="text-xs text-[#777] mt-1">
-              Cryptographically enforced authorities derived from the current verified session claims:
+              Permissions granted to your account. The server checks them on every request:
             </p>
 
             <div className="flex flex-wrap gap-2 pt-3">
-              {currentUser?.description ? (
-                <div className="rounded-xl bg-purple-950/30 border border-purple-500/25 p-3 text-xs text-purple-200">
-                  {currentUser.description}
-                </div>
+              {currentUser?.permissions && currentUser.permissions.length > 0 ? (
+                currentUser.permissions.map((permission) => (
+                  <span
+                    key={permission}
+                    className="rounded-lg bg-purple-950/30 border border-purple-500/25 px-2 py-1 text-[10px] font-mono text-purple-200"
+                  >
+                    {permission}
+                  </span>
+                ))
               ) : (
-                <span className="text-xs text-[#666]">Standard guest permissions active</span>
+                <span className="text-xs text-[#666]">No permissions granted</span>
               )}
             </div>
           </div>
 
-          <div className="pt-3 border-t border-[#222] space-y-2 text-xs text-[#888]">
-            <div className="flex justify-between">
-              <span>Token Signature:</span>
-              <span className="font-mono text-white">HMAC-SHA256 (256-bit)</span>
-            </div>
-            <div className="flex justify-between">
-              <span>Auth Session:</span>
-              <span className="font-mono text-emerald-400">VALID / ENCRYPTED</span>
-            </div>
-            <div className="flex justify-between">
-              <span>Fintech Clearance:</span>
-              <span className="font-semibold text-white">Digital Wallet + Circuit Breaker</span>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -423,12 +380,10 @@ export default function ProfilePage() {
             </div>
             <div>
               <h2 className="text-lg font-bold text-white tracking-tight flex items-center gap-2">
-                {isStaff ? 'Circuit Operations & Transaction Ledgers' : 'My Activity & Order History'}
+                My Activity & Order History
               </h2>
               <p className="text-xs text-zinc-400">
-                {isStaff
-                  ? 'Complete circuit-wide operational audit across bookings, culinary orders, CineCash ledgers, and squad splits'
-                  : 'Your personal tickets, gourmet F&B delivery orders, CineCash wallet transactions, and squad splits'}
+                Your personal tickets, gourmet F&B delivery orders, CineCash wallet transactions, and squad splits
               </p>
             </div>
           </div>
@@ -438,6 +393,7 @@ export default function ProfilePage() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-500" />
             <input
               type="text"
+              aria-label="Search history"
               value={historySearch}
               onChange={(e) => setHistorySearch(e.target.value)}
               placeholder="Search history records..."
@@ -445,6 +401,7 @@ export default function ProfilePage() {
             />
             {historySearch && (
               <button
+                aria-label="Clear search"
                 onClick={() => setHistorySearch('')}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-zinc-500 hover:text-white"
               >
@@ -535,7 +492,7 @@ export default function ProfilePage() {
                           <div>
                             <h4 className="text-sm font-bold text-white">{t.movieTitle}</h4>
                             <p className="text-[11px] text-zinc-400">
-                              {t.auditorium || 'Assigned Screen'} • {t.showtime || 'Today'}
+                              {t.auditorium || 'Assigned Screen'} • {[t.showDate, t.showTime].filter(Boolean).join(' • ')}
                             </p>
                           </div>
                         </div>
@@ -563,20 +520,20 @@ export default function ProfilePage() {
                         <div className="p-2.5 rounded-xl bg-zinc-950/60 border border-zinc-800">
                           <span className="text-[10px] text-zinc-500 uppercase block">Total Paid</span>
                           <span className="font-bold text-emerald-400 font-mono">
-                            ${(t.totalPrice || 18.0).toFixed(2)}
+                            ${t.totalPaid.toFixed(2)}
                           </span>
                         </div>
                       </div>
 
                       <div className="mt-3 text-[10px] text-zinc-500 font-mono flex items-center justify-between">
                         <span>Pass: {t.ticketId}</span>
-                        <span>Payment: {t.paymentMethod || 'CineCash'}</span>
+                        <span>Payment: {t.paymentMethod || '—'}</span>
                       </div>
                     </div>
 
                     <div className="pt-3 border-t border-zinc-800/80 flex items-center justify-between">
                       <span className="text-[11px] text-zinc-400 flex items-center gap-1 font-mono">
-                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" /> HMAC Verified
+                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" /> HMAC Signed
                       </span>
                       <Link
                         href={`/tickets?id=${t.ticketId}`}
@@ -657,19 +614,19 @@ export default function ProfilePage() {
                         </span>
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                           {order.items && order.items.length > 0 ? (
-                            order.items.map((it: any, i: number) => (
+                            order.items.map((it, i) => (
                               <div
                                 key={i}
                                 className="flex items-center justify-between rounded-xl bg-zinc-950/60 border border-zinc-800 p-2.5 text-zinc-300"
                               >
                                 <span className="truncate">{it.name || 'Gourmet Selection'}</span>
                                 <span className="font-mono text-zinc-400 text-[11px] shrink-0 ml-2">
-                                  x{it.quantity || 1} • ${(it.price || 8.5).toFixed(2)}
+                                  x{it.quantity || 1}{it.price != null && ` • $${it.price.toFixed(2)}`}
                                 </span>
                               </div>
                             ))
                           ) : (
-                            <div className="text-zinc-500 text-xs">Standard VIP Gourmet Tray</div>
+                            <div className="text-zinc-500 text-xs">No item details</div>
                           )}
                         </div>
                       </div>
@@ -711,11 +668,7 @@ export default function ProfilePage() {
             ) : (
               <div className="space-y-2.5">
                 {filteredWalletTransactions.map((tx) => {
-                  const isCredit =
-                    tx.type === 'INITIAL_GRANT' ||
-                    tx.type === 'TOP_UP' ||
-                    tx.type === 'REFUND' ||
-                    tx.type.includes('CREDIT')
+                  const isCredit = isCreditTransaction(tx.type)
 
                   return (
                     <div
@@ -757,10 +710,10 @@ export default function ProfilePage() {
                             isCredit ? 'text-emerald-400' : 'text-white'
                           }`}
                         >
-                          {isCredit ? '+' : '-'}${tx.amount.toFixed(2)}
+                          {isCredit ? '+' : '-'}{money(Math.abs(tx.amount))}
                         </span>
                         <span className="block text-[10px] text-zinc-500 font-mono">
-                          Bal: ${tx.balanceAfter.toFixed(2)}
+                          Bal: {money(tx.balanceAfter)}
                         </span>
                       </div>
                     </div>
@@ -788,7 +741,7 @@ export default function ProfilePage() {
             ) : (
               <div className="space-y-3">
                 {filteredExpenses.map((exp) => {
-                  const pendingCount = exp.shares.filter((s) => !s.paid && !s.isPaid).length
+                  const pendingCount = exp.shares.filter((s) => !s.isPaid).length
                   const isSettled = pendingCount === 0
 
                   return (
@@ -846,8 +799,8 @@ export default function ProfilePage() {
         )}
       </div>
 
-      {/* Persona Switcher Deck */}
-      <div className="space-y-4">
+      {/* Persona Switcher Deck (demo mode only) */}
+      {canSwitchPersona && <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-lg font-bold text-white tracking-tight flex items-center gap-2">
@@ -884,22 +837,22 @@ export default function ProfilePage() {
                 <div className="space-y-3">
                   <div className="flex items-center gap-3">
                     <img
-                      src={p.avatar}
-                      alt={p.name}
+                      src={p.avatarUrl}
+                      alt={p.fullName || p.name || p.role}
                       className="w-12 h-12 rounded-xl object-cover border border-[#333]"
                     />
                     <div>
-                      <h3 className="text-sm font-bold text-white">{p.name}</h3>
+                      <h3 className="text-sm font-bold text-white">{p.fullName || p.name}</h3>
                       <p className="text-[11px] font-mono text-purple-400">{p.role}</p>
                     </div>
                   </div>
 
                   <p className="text-xs text-[#999] leading-relaxed">
-                    {p.description}
+                    {p.roleDisplayName}
                   </p>
 
                   <div className="text-[11px] font-mono text-[#666] pt-1">
-                    Tier: {p.tier} ({p.badge})
+                    Tier: {p.membershipTier || '—'}
                   </div>
                 </div>
 
@@ -926,33 +879,7 @@ export default function ProfilePage() {
             )
           })}
         </div>
-      </div>
-
-      {/* Security & Audit Telemetry */}
-      <div className="rounded-2xl bg-[#141414] border border-[#222] p-6 space-y-4">
-        <h3 className="text-sm font-bold text-white flex items-center gap-2">
-          <Lock className="h-4 w-4 text-purple-400" />
-          Enterprise Audit Log & Device Integrity
-        </h3>
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-xs">
-          <div className="p-3.5 rounded-xl bg-[#191919] border border-[#252525]">
-            <span className="text-[#666] block text-[10px] uppercase font-mono">TLS Connection</span>
-            <span className="font-semibold text-emerald-400">TLS 1.3 · AES-256-GCM</span>
-          </div>
-          <div className="p-3.5 rounded-xl bg-[#191919] border border-[#252525]">
-            <span className="text-[#666] block text-[10px] uppercase font-mono">Circuit Gatekeeper</span>
-            <span className="font-semibold text-white">Spring Security 6.1 RBAC</span>
-          </div>
-          <div className="p-3.5 rounded-xl bg-[#191919] border border-[#252525]">
-            <span className="text-[#666] block text-[10px] uppercase font-mono">Multi-Tenant Isolation</span>
-            <span className="font-semibold text-purple-400">ThreadLocal Virtual Scopes</span>
-          </div>
-          <div className="p-3.5 rounded-xl bg-[#191919] border border-[#252525]">
-            <span className="text-[#666] block text-[10px] uppercase font-mono">Anti-Tamper Signature</span>
-            <span className="font-semibold text-white font-mono">HMAC-SHA256 Validated</span>
-          </div>
-        </div>
-      </div>
+      </div>}
     </div>
   )
 }

@@ -4,6 +4,9 @@
 
 ---
 
+This is the only rulebook. `GEMINI.md` and the `code-review` skill point here and must not restate the rules,
+because copies drift apart. A rule that a script can check belongs in `verify-all.sh` as well.
+
 ## 📑 Table of Contents
 1. [Architectural Overview & Core Directives](#1-architectural-overview--core-directives)
 2. [SOLID Principles Enforcement](#2-solid-principles-enforcement)
@@ -16,9 +19,11 @@
 5. [Permission-Set Access Control (PBAC / RBAC)](#5-permission-set-access-control-pbac--rbac)
 6. [Zero Hardcoded Data Policy](#6-zero-hardcoded-data-policy)
 7. [Concurrency, Transactions & Zero Dual-Write](#7-concurrency-transactions--zero-dual-write)
-8. [Automated Quality Verification Gates & UI Checklist](#8-automated-quality-verification-gates--ui-checklist)
-   - [8.1 Repository-Wide Pre-Push Verification Gates](#81-repository-wide-pre-push-verification-gates)
-   - [8.2 Frontend UI Engineering Quality Checklist](#82-frontend-ui-engineering-quality-checklist)
+8. [Security](#8-security)
+9. [Money, Checkout & API Contracts](#9-money-checkout--api-contracts)
+10. [Honest Output](#10-honest-output)
+11. [Testing, Migrations & Scripts](#11-testing-migrations--scripts)
+12. [Quality Gates & UI Checklist](#12-quality-gates--ui-checklist)
 
 ---
 
@@ -26,9 +31,9 @@
 
 CineMind is an AI-native theatrical exhibition, smart reservations, and multi-agent operations platform built on a decoupled full-stack architecture:
 
-- **Backend (`ai-assistant-service`)**: Spring Boot 3.3, Java 21, Spring WebFlux (reactive SSE streams), Spring WebSockets, Spring AI (Gemini 2.0 & Groq Qwen LPUs), Resilience4j Circuit Breakers, HikariCP, and PostgreSQL/Redis.
+- **Backend (`ai-assistant-service`)**: Spring Boot 3.3, Java 21, Spring MVC with Reactor `Flux` for SSE streams, Spring WebSockets, Spring Security, Flyway, Spring AI (Gemini & Groq), Resilience4j Circuit Breakers, HikariCP, and PostgreSQL/Redis.
 - **Frontend (`ai-assistant-ui`)**: Next.js 14 (App Router), React 18, TypeScript, Tailwind CSS, Lucide Icons.
-- **Database (Single Source of Truth)**: PostgreSQL for authoritative transactional persistence; Redis for distributed caching, session tracking, and token revocation.
+- **Database (Single Source of Truth)**: PostgreSQL for authoritative transactional persistence; Redis for caching, sign-in sessions, and passing live events between servers.
 
 ---
 
@@ -61,7 +66,11 @@ Every pull request, commit, and code modification must strictly follow SOLID eng
 
 ### D — Dependency Inversion Principle (DIP)
 - High-level classes and controllers must depend exclusively on **interface abstractions**, never concrete implementation classes (`MovieCatalogServiceImpl`, `WalletServiceImpl`).
-- Use Spring `@Autowired` constructor injection targeting interface abstractions.
+- Use constructor injection.
+
+### When not to apply a pattern
+An interface needs a second implementation, a test double, or an outside system behind it. A single internal class
+(`SeatPlan`, `SalesMetrics`) does not need one. Prefer the simplest code that meets the requirement.
 
 ---
 
@@ -71,15 +80,16 @@ Every pull request, commit, and code modification must strictly follow SOLID eng
 
 | Pattern | Target Feature / Component | Implementation Contract |
 | :--- | :--- | :--- |
-| **Strategy Pattern** | Theatrical Pricing Engine | `PricingStrategy`, `StandardCatalogPricingStrategy`, `ImaxLargeFormatStrategy`, `PricingEngine`. Enforces `supports(format)` and `@Order` priority. |
-| **Adapter Pattern** | Polymorphic Payment Gateways | `PaymentGatewayAdapter`, `ResilientCardPaymentAdapter`, `FintechWalletPaymentAdapter`, `PaymentAdapterRegistry`. Unifies diverse third-party APIs into a single execution contract. |
+| **Strategy Pattern** | Theatrical Pricing Engine | `PricingStrategy`, `StandardCatalogPricingStrategy`, `ImaxLargeFormatStrategy`, `DolbyCinemaStrategy`, `PricingEngine`. Enforces `supports(format)` and `@Order` priority. |
+| **Adapter Pattern** | Polymorphic Payment Gateways | `PaymentGatewayAdapter`, `ResilientCardPaymentAdapter`, `FintechWalletPaymentAdapter`, `CashPaymentAdapter`, `PaymentAdapterRegistry`. An unknown method is an error, never a fallback to another adapter. Unifies diverse third-party APIs into a single execution contract. |
 | **Circuit Breaker Pattern** | Remote AI & Fintech Endpoints | Resilience4j circuit breakers wrapping remote LLMs (Google Gemini, Groq) and payment gateways, preventing cascading thread pool exhaustion. |
-| **Template Method Pattern** | Transactional Checkout | `OrderProcessor`, `ConcessionOrderProcessor`, `TicketOrderProcessor`. Defines invariant skeleton algorithms while delegating specific steps to subclasses. |
+| **Template Method Pattern** | Transactional Checkout | `OrderProcessingTemplate`, `ConcessionOrderProcessor`, `TicketOrderProcessor`. Reserve → price → charge → record in one transaction; an external charge is refunded when it rolls back. |
 | **Chain of Responsibility** | Defensive Prompt Injection Guard | `PromptSecurityFilter`, `RegexAdversarialFilter`, `LlmSemanticInjectionFilter`, `SecurityFilterChain`. Intercepts adversarial prompts before reaching LLMs. |
 | **Specification / Policy** | RBAC / PBAC Policy Engine | `rbacRegistry.ts`, `rbacPolicyEngine.hasPermission()`, `<PermissionGate />`. Evaluates atomic permission sets rather than hardcoded role strings. |
-| **Mediator Pattern** | Multi-Agent Swarm Orchestrator | `MultiAgentOrchestratorService`, `CinemaAgent`, `AgentWebSocketHandler`. Coordinates autonomous booking, ticketing, and concierge agents without direct agent-to-agent coupling. |
-| **Observer / Pub-Sub** | Real-Time Live Streaming | Spring WebFlux `Flux<ServerSentEvent>`, browser `EventSource`, and WebSockets (`/ws/agents`). Broadcasts live seat locks, kitchen orders, and agent traces. |
-| **Memento / Double-Entry Ledger** | Digital Wallet Auditability | `WalletTransaction`. Maintains immutable, historical credit/debit records with balance reconstruction capabilities. |
+| **Mediator Pattern** | Multi-Agent Swarm Orchestrator | `MultiAgentOrchestratorService`, `BookingIntent`, `McpToolRegistry`, `AgentWebSocketHandler`. Code decides what is bought, as the signed-in user; the model only writes the summary. |
+| **Observer / Pub-Sub** | Real-Time Live Streaming | `LiveStreams`, `EventBroadcaster`, `EventSource`, WebSockets (`/ws/agents`). Events go out after commit, reach every server through Redis, and carry only what the subscriber may see. |
+| **Append-only ledger** | Digital Wallet Auditability | `WalletTransaction`. Every balance change and its record are written in one transaction. |
+| **Transactional Outbox** | Notifications | `OutboxService`, `OutboxRelayWorker`. Delivery is at least once, so every channel must ignore an event id it has already handled. |
 | **Externalized Prompt Template** | AI Agents & Swarm Personas | `src/main/resources/prompts/*.st`, Spring AI `PromptTemplate`, `Resource`. Isolates prompt engineering from Java bytecode; zero raw prompt strings in services. |
 
 ### 3.2 Frontend UI Design Patterns
@@ -91,7 +101,7 @@ Every pull request, commit, and code modification must strictly follow SOLID eng
 | **Container vs. Presentational** | Smart Pages vs. Dumb Widgets (`src/app/` vs `src/components/`) | **Separation of Concerns**: Page containers manage data fetching, URL query params, and domain service calls; dumb presentational components receive pure typed props and emit events with zero side-effects. |
 | **Policy Guard / Access Shield** | PBAC Security Layer (`RbacAccessShield`, `PermissionGate`) | **Declarative Capability Gating**: Views and action buttons are gated by atomic permissions (`Permissions.BOOK_SEATS`, `Permissions.ADMIN_ACCESS`) via `rbacPolicyEngine.hasPermission()`, never hardcoded role string conditionals (`role === 'ADMIN'`). |
 | **Compound Component** | Modals, Dropdowns & Tab Suites | Components like `<Modal>`, `<SegmentedControl>`, and `<TheatricalCard>` use composable subcomponents (`Modal.Header`, `Modal.Body`, `Modal.Footer`) to prevent monolithic 50-prop components. |
-| **Headless State Machine / Custom Hooks** | Business State (`useConcessionsCart`, `useSeatLocking`, `useRemoteConfig`) | Complex multi-step flows (seat locking timers, cart calculations, audio chimes) are extracted into pure custom hooks, keeping JSX lean and focused on rendering. |
+| **Headless State Machine / Custom Hooks** | Business State (`useConcessionsCart`, `useSeatLock`, `useTicketQuote`, `useCheckoutKey`, `useRemoteConfig`) | Complex multi-step flows (seat locking timers, cart calculations, audio chimes) are extracted into pure custom hooks, keeping JSX lean and focused on rendering. |
 | **Observer & Teardown** | Reactive Pub-Sub (`EventSource`, WebSockets) | **Clean Unmount Hygiene**: Every SSE connection (`/stream`) and WebSocket listener must register an explicit teardown inside `useEffect(() => { ... return () => eventSource.close(); }, [])` to prevent connection leaks across page transitions. |
 
 ---
@@ -125,6 +135,7 @@ To minimize future code changes, clearly separate **Business Rules (Backend/DB S
 
 ### Golden Rule:
 - **Never put money, permissions, pricing calculations, or seat numbers in frontend hardcoded arrays.**
+- **Example: seats.** The `seats` and `seat_tiers` tables decide which seats exist, their tier, price and view rank. Java reads them through `SeatPlan`, and the UI draws what `/api/v1/tickets/seats` returns. The UI owns only the tier colours.
 - **Never put Tailwind CSS strings, icon SVGs, or client layout flags in PostgreSQL tables.**
 
 ### 4.2 The Best-Practice Bridge: The Remote Config Pattern
@@ -171,12 +182,18 @@ CineMind uses a **declarative Permission-Set Based Access Control (PBAC)** model
 - **Management & Box Office**: `MANAGE_THEATRE`, `MANAGE_FNB_MENU`, `VIEW_BOX_OFFICE`, `DYNAMIC_YIELD_SURGE`, `CATALOG_MUTATE`, `MANAGE_RBAC`, `ADMIN_ACCESS`.
 - **Engineering & APM**: `APM_TRACES`, `LLMOPS_TELEMETRY`, `RAG_INGESTION`.
 
+### Policy
+- **Check permissions, not roles.** A role is only a named set of permissions. `requireRole` is for the few rules about the role itself.
+- Identity comes from the server-side session and nothing else: see [Security](#8-security).
+- Hiding a button is a convenience. The server check is the protection, and both are required.
+- A person's own records need an ownership check too. Answer 404, not 403, for someone else's ticket, so ids cannot be probed.
+
 ### Enforcement Directives
 - **Backend Controllers**:
   ```java
-  authService.requirePermission("ADMIN_ACCESS");
-  authService.requirePermission("RAG_INGESTION");
-  authService.requirePermission("SCAN_GATE_PASS");
+  UserProfile caller = authService.requireAuthenticated();
+  UserProfile staff = authService.requirePermission("SCAN_GATE_PASS");
+  ticketService.cancel(caller, ticketId); // services take the caller and check ownership
   ```
 - **Frontend Components**:
   ```tsx
@@ -198,50 +215,86 @@ CineMind uses a **declarative Permission-Set Based Access Control (PBAC)** model
 1. **Zero Mock / Seed Arrays in Code**:
    - Never embed hardcoded seed fixtures, mock collections, or dummy data arrays in Java service classes, controllers, or React UI pages (`List.of(...)`, `seedInitial...`).
    - Catalog items, movies, menus, and user profiles must reside strictly in PostgreSQL or be ingested dynamically via documented REST endpoints.
-2. **Zero Hardcoded Identifiers in SQL Queries**:
-   - All SQL queries must be parameterized (`?` or `:namedParam`). Never concatenate literals into query strings (`WHERE id = '...'`).
+2. **Parameterized SQL**:
+   - Values from outside the query are always parameters (`?` or `:namedParam`), never concatenated. Fixed states such as `status = 'PENDING'` may be written out.
 3. **Zero Inline DDL in Java Application Code**:
    - Never execute DDL statements (`CREATE TABLE`, `ALTER TABLE`) via inline `jdbcTemplate.execute(...)` inside Java services.
-   - All schema changes must reside strictly in `schema.sql` or Flyway migration scripts.
+   - All schema changes are new Flyway migrations: see [section 11](#11-testing-migrations--scripts).
 
 ---
 
 ## 7. Concurrency, Transactions & Zero Dual-Write
 
 1. **Single Source of Truth (SSOT)**:
-   - When persistent storage (PostgreSQL, Redis) is enabled, it is the sole authoritative state. All queries must query the database directly.
+   - When persistent storage (PostgreSQL, Redis) is enabled, it is the sole authoritative state. Caches are copies: they may be empty or stale without causing a wrong charge, seat, or permission.
 2. **Zero Dual-Write Anti-Pattern**:
    - **Never dual-write** to both a database (`JdbcTemplate` / JPA) and an ad-hoc local heap collection (`ConcurrentHashMap`, `ArrayList`).
    - Dual-writing causes distributed cache incoherence across multi-instance cloud containers and thread race conditions.
 3. **Spring `@Transactional` Demarcation**:
-   - All mutating business operations (`create*`, `update*`, `delete*`, and bulk ingestion pipelines) must be explicitly demarcated with `@Transactional`.
+   - All mutating business operations (`create*`, `update*`, `delete*`, and bulk ingestion pipelines) must be explicitly demarcated with `@Transactional`. Evict caches and publish events with `AfterCommit`, or others will see data that is then rolled back.
 4. **Distributed Caching Standards**:
-   - If caching is required for performance, use Redis with explicit TTLs and cache invalidation policies (`@Cacheable`, `@CacheEvict`), never uncoordinated local JVM memory.
+   - If caching is required for performance, use Redis with explicit TTLs and cache invalidation policies (`@Cacheable`, `@CacheEvict`), never uncoordinated local JVM memory. Small, bounded, per-server copies are fine where staleness is harmless (`LlmOpsCacheManager`).
+5. **Let the database decide races**:
+   - Seats are protected by a primary key, balances by a row lock or a conditional `UPDATE`. "Check, then write" in Java is a bug even inside a transaction.
 
 ---
 
-## 8. Automated Quality Verification Gates & UI Checklist
+## 8. Security
 
-### 8.1 Repository-Wide Pre-Push Verification Gates
+1. **Default deny.** `SecurityConfig` refuses every path that is not on its public list. Adding to that list needs a reason in the review.
+2. **Identity lives on the server.** Sign-in sets an HttpOnly cookie. Never trust a role, user id, or permission from a header, query parameter, body, WebSocket message, or `localStorage`. Roles are read again on every request.
+3. **Demo persona switching** exists only when `DEMO_PERSONAS_ENABLED=true`, and never on a hosted deployment.
+4. **Secrets come from the environment.** No working default in code or YAML: a missing secret stops the start. Add new ones to `.env.example` without a value.
+5. **A leaked secret is rotated, not deleted.** Git keeps history, so removing the line does not undo the leak.
+6. **Do not put credentials in URLs** or logs. Error responses never contain exception text or SQL.
+7. **Text sent to a model** is the version returned by `PromptGuardService`, with card numbers removed. Model output is untrusted: it never decides a price, a permission, or a purchase.
 
-Before executing any commit or push, all **7 Pre-Push Quality Gates** must pass with 100% success:
+## 9. Money, Checkout & API Contracts
+
+1. **The server sets every price.** Requests carry ids and quantities. An amount sent by a client is ignored, or rejected.
+2. **`BigDecimal` in Java, `NUMERIC(12,2)` in PostgreSQL.** Never `double`. Round each line to cents, then add.
+3. **Everything that moves money requires an `Idempotency-Key`.** The same key and body return the first result; the same key with another body is an error. Clients keep one key per checkout and reuse it on retry.
+4. **Charge and deliver in one server call.** Two calls (pay, then issue) lose money when the second fails.
+5. **Refund to the original payment method**, and only the amount that was paid.
+6. **GET never changes anything.** Browsers repeat GETs and reconnect event streams on their own.
+7. **Typed requests.** Use records with validation instead of `Map<String, Object>`.
+8. **One error shape**, from `ApiErrorHandler`: `{status, error, message}`. Throw `ApiException` for expected failures. Do not catch an exception to return an empty list: "no data" and "the database is down" are different answers.
+
+## 10. Honest Output
+
+- Never invent a number, score, quote, or trend. What cannot be measured is `null`, and the UI hides it.
+- Never report success for work that was not done. Simulated parts (card payments, email) say so in the code and the README.
+- When a model or provider is down, say that it is unavailable. Do not show a canned answer as if it were real, and do not cache the outage message.
+- The README lists what the code does today. Plans go into an issue.
+
+## 11. Testing, Migrations & Scripts
+
+1. **Write the failing test first**, see it fail for the expected reason, then fix the code. Every bug fix gets a test.
+2. **Test through HTTP with real PostgreSQL and Redis** (`IntegrationTest`, Testcontainers). Mock only what is outside the system. `assertTrue(true)` and tests of mocks are not tests.
+3. **Cover the unhappy path** of anything that touches money or access: not signed in, wrong person, repeated, at the same time, and rolled back.
+4. **Migrations are append-only.** Add `V<n>__<what>.sql` in `db/migration`; never edit one that has been pushed.
+5. **Scripts that change data** use `scripts/lib/db.cjs`: a dry run unless `--apply --confirm-host=<host>` names the database to change.
+6. **A fresh clone must build** with `mvn test`, with nothing preinstalled in `~/.m2`.
+
+## 12. Quality Gates & UI Checklist
 
 ```bash
-# Execute Full Pre-Push Verification Suite
 ./.agents/skills/code-review/scripts/verify-all.sh
 ```
 
-### Verification Checklist:
-1. **Gate 1**: Zero secrets or credentials staged in git diff.
-2. **Gate 2A**: Zero `instanceof` downcasts in Strategy/Adapter engines (LSP).
-3. **Gate 2B**: Zero raw `fetch()` calls in UI pages (all calls use typed services).
-4. **Gate 3**: Concurrency verified (zero dual-write hazards; SSOT enforced).
-5. **Gate 4**: Zero hardcoded seed arrays, zero hardcoded SQL literals, zero inline DDL.
-6. **Gate 5**: Backend compiles cleanly: `cd ai-assistant-service && mvn test-compile` (0 errors).
-7. **Gate 6**: Frontend TypeScript type safety: `cd ai-assistant-ui && tsc --noEmit` (0 errors).
-8. **Gate 7**: Automated regression test suite: `./node_bin/node test-suite.mjs` (59/59 tests passing, 100%).
+| Check | How |
+| :--- | :--- |
+| Secrets | `scan-secrets.sh` reads every tracked and new file |
+| Source rules | no `instanceof` in strategies, raw `fetch` in pages, DDL or seeds in Java, identity headers, or `double` money |
+| Released migrations | unchanged since `origin/master` |
+| Backend | `mvn test` for every module |
+| Frontend | type check, lint, unit tests |
+| End to end | `scripts/run-e2e.sh` starts the API on throwaway databases and runs `test-suite.mjs` |
 
-### 8.2 Frontend UI Engineering Quality Checklist
+GitHub Actions (`.github/workflows/ci.yml`) runs the tests and the secret scan on every push and pull request, and builds the UI.
+Do not write test counts into documents: they are out of date with the next commit.
+
+### Frontend checklist
 
 Every frontend change across `ai-assistant-ui/src/app` and `ai-assistant-ui/src/components` must pass this verification:
 
@@ -252,7 +305,10 @@ Every frontend change across `ai-assistant-ui/src/app` and `ai-assistant-ui/src/
 - [ ] **5. PBAC Capability Gating**: All restricted buttons and tabs use `rbacPolicyEngine.hasPermission()` or `<PermissionGate />`.
 - [ ] **6. Strict TypeScript Verification**: No arbitrary `any` casting for domain entities. `cd ai-assistant-ui && ./node_modules/.bin/tsc --noEmit` must pass with 0 errors.
 - [ ] **7. Reactive Teardown**: All `setInterval`, `EventSource`, and `WebSocket` instances are closed on unmount (`return () => eventSource.close()`).
-- [ ] **8. Optimistic UI with Error Boundary**: State updates (like cart additions or seat toggles) handle API errors gracefully with alert toasts.
+- [ ] **8. Failures look like failures**: A success message appears only after the server confirmed it. On an error, keep the previous state and show why.
+- [ ] **9. Money from the server**: The UI shows quotes and receipts returned by the API and never adds up a price itself.
+- [ ] **10. Accessible**: Dialogs use the shared `Modal`, inputs have labels, icon-only buttons have `aria-label`, and everything works from the keyboard.
+- [ ] **11. Small pages**: Move state into hooks and sections into components before a page passes about 500 lines.
 
 ---
 

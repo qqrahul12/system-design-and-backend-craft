@@ -1,4 +1,4 @@
-import { apiClient } from './apiClient';
+import { apiClient, idempotencyHeader } from './apiClient';
 
 export interface WalletTransaction {
   txnId: string;
@@ -34,26 +34,29 @@ export function formatCurrency(amount: number, currency = 'USD'): string {
   return `${symbol}${amount.toFixed(2)}`;
 }
 
+/** True for entries that add money to the wallet. */
+export function isCreditTransaction(type: string): boolean {
+  return /TOP_?UP|GRANT|REFUND|COMP|CREDIT|BONUS|GOODWILL|RECEIVED/.test(type);
+}
+
 export const walletService = {
   getWalletSummary: (): Promise<WalletSummary> => apiClient.get<WalletSummary>('/api/v1/wallet'),
 
-  topUp: (amount: number, paymentMethod: string, idempotencyKey?: string): Promise<WalletTransaction> =>
+  topUp: (amount: number, idempotencyKey: string): Promise<WalletTransaction> =>
     apiClient.post<WalletTransaction>(
       '/api/v1/wallet/topup',
-      { amount, paymentMethod },
-      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined
+      { amount, paymentMethod: 'CARD' },
+      { headers: idempotencyHeader(idempotencyKey) }
     ),
 
-  pay: (amount: number, description: string, idempotencyKey?: string): Promise<WalletTransaction> =>
-    apiClient.post<WalletTransaction>(
-      '/api/v1/wallet/pay',
-      { amount, description },
-      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined
-    ),
+  /** Courtesy credit to another customer's wallet. Needs MANAGE_THEATRE. */
+  comp: (
+    payload: { recipientEmail: string; amount: number; reason: string },
+    idempotencyKey: string
+  ): Promise<WalletTransaction> =>
+    apiClient.post<WalletTransaction>('/api/v1/wallet/comp', payload, {
+      headers: idempotencyHeader(idempotencyKey),
+    }),
 
-  setCurrency: (currency: string): Promise<WalletSummary> =>
-    apiClient.post<WalletSummary>('/api/v1/wallet/currency', { currency }),
-
-  formatCurrency,
-  getCurrencySymbol,
+  /** Only possible while the balance is 0: the backend does not convert money. */
 };

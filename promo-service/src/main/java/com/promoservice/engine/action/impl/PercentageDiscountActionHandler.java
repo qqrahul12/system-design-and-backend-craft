@@ -7,6 +7,8 @@ import com.promoservice.domain.impl.DefaultCartContext;
 import com.promoservice.engine.action.ActionHandler;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -34,10 +36,12 @@ public class PercentageDiscountActionHandler implements ActionHandler {
             return cart;
         }
 
-        double percentage = Double.parseDouble(percentageObj.toString());
+        BigDecimal percentage = new BigDecimal(percentageObj.toString());
         long currentSubtotal = cart.getSubtotalCents();
 
-        long discountCents = Math.round(currentSubtotal * (percentage / 100.0));
+        long discountCents = BigDecimal.valueOf(currentSubtotal).multiply(percentage)
+                .movePointLeft(2).setScale(0, RoundingMode.HALF_UP).longValueExact();
+        discountCents = Math.min(discountCents, currentSubtotal);
 
         if (config.containsKey("max_discount_cents") && config.get("max_discount_cents") != null) {
             long maxCap = Long.parseLong(config.get("max_discount_cents").toString());

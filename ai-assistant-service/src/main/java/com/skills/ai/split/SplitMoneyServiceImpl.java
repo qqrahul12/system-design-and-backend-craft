@@ -1,480 +1,229 @@
 package com.skills.ai.split;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.skills.ai.auth.AuthService;
+import com.skills.ai.auth.AuthService.UserProfile;
 import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
 import com.skills.ai.patterns.adapter.PaymentGatewayAdapter;
-import com.skills.ai.patterns.adapter.PaymentResult;
-import com.skills.ai.persistence.queries.SplitMoneySqlQueries;
-import com.skills.ai.cache.RedisCache;
-import com.skills.ai.util.JsonUtils;
+import com.skills.ai.patterns.adapter.PaymentMethod;
+import com.skills.ai.util.AfterCommit;
 import com.skills.ai.wallet.WalletService;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import com.skills.ai.web.ApiException;
+import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
-import java.time.Duration;
 import java.time.Instant;
-import java.util.*;
-import java.util.Optional;
-import java.util.stream.Collectors;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 import static com.skills.ai.persistence.queries.SplitMoneySqlQueries.*;
 
-/**
- * Enterprise Service Implementation for Squad Bill Splitting & Shared Payments.
- * Adheres strictly to Single Source of Truth (PostgreSQL) and zero dual-write principles.
- * Features L2 Distributed Redis caching with explicit TTLs (15m catalog, 5m ledger/balances)
- * and transactional cache eviction on bill mutations.
- */
-@Slf4j
 @Service
+@RequiredArgsConstructor
 public class SplitMoneyServiceImpl implements SplitMoneyService {
 
-    private static final String REDIS_KEY_SPLIT_USERS = "cinemind:split:users";
-    private static final String REDIS_KEY_SPLIT_GROUPS = "cinemind:split:groups";
-    private static final String REDIS_KEY_SPLIT_EXPENSES = "cinemind:split:expenses";
-    private static final String REDIS_KEY_SPLIT_BALANCES_PREFIX = "cinemind:split:balances:";
-    private static final Duration SPLIT_CATALOG_TTL = Duration.ofMinutes(15);
-    private static final Duration SPLIT_LEDGER_TTL = Duration.ofMinutes(5);
+    private static final BigDecimal MAX_TOTAL = new BigDecimal("10000");
+    private static final int MAX_MEMBERS = 50;
 
-    private final WalletService walletService;
-    private final PaymentAdapterRegistry paymentAdapterRegistry;
-    private final JdbcTemplate jdbcTemplate;
-    private final RedisCache cache;
-    private final ObjectMapper objectMapper;
-
-    public SplitMoneyServiceImpl(
-            WalletService walletService,
-            PaymentAdapterRegistry paymentAdapterRegistry,
-            @Autowired(required = false) JdbcTemplate jdbcTemplate,
-            @Autowired(required = false) StringRedisTemplate redisTemplate,
-            @Autowired(required = false) ObjectMapper objectMapper
-    ) {
-        this.walletService = walletService;
-        this.paymentAdapterRegistry = paymentAdapterRegistry;
-        this.jdbcTemplate = jdbcTemplate;
-        this.cache = RedisCache.of(redisTemplate);
-        this.objectMapper = (objectMapper != null) ? objectMapper : JsonUtils.getMapper();
-    }
+    private final JdbcTemplate jdbc;
+    private final WalletService wallets;
+    private final PaymentAdapterRegistry payments;
+    private final AuthService auth;
 
     @Override
-    public List<SplitUser> listUsers() {
-        Optional<List<SplitUser>> cachedUsers = cache.getAndDeserialize(
-                REDIS_KEY_SPLIT_USERS, raw -> objectMapper.readValue(raw, new TypeReference<List<SplitUser>>() {}));
-        if (cachedUsers.isPresent() && !cachedUsers.get().isEmpty()) {
-            log.debug("[Redis Cache HIT] Retrieved {} squad users in <1ms", cachedUsers.get().size());
-            return cachedUsers.get();
-        }
-
-        if (jdbcTemplate == null) {
-            return Collections.emptyList();
-        }
-        try {
-            List<SplitUser> users = jdbcTemplate.query(SELECT_ALL_USERS, this::mapRowToUser);
-            cache.serializeAndSet(REDIS_KEY_SPLIT_USERS, users, objectMapper::writeValueAsString, SPLIT_CATALOG_TTL);
-            return users;
-        } catch (Exception e) {
-            log.warn("Error listing users from PostgreSQL: {}", e.getMessage());
-            return Collections.emptyList();
-        }
-    }
-
-    @Override
-    public Optional<SplitUser> getUser(String id) {
-        if (id == null || jdbcTemplate == null) return Optional.empty();
-        try {
-            List<SplitUser> users = jdbcTemplate.query(SELECT_USER_BY_ID, this::mapRowToUser, id);
-            if (!users.isEmpty()) return Optional.of(users.get(0));
-        } catch (Exception e) {
-            log.warn("Error getting user {} from PostgreSQL: {}", id, e.getMessage());
-        }
-        return Optional.empty();
-    }
-
-    @Override
-    public List<SplitGroup> listGroups() {
-        Optional<List<SplitGroup>> cachedGroups = cache.getAndDeserialize(
-                REDIS_KEY_SPLIT_GROUPS, raw -> objectMapper.readValue(raw, new TypeReference<List<SplitGroup>>() {}));
-        if (cachedGroups.isPresent() && !cachedGroups.get().isEmpty()) {
-            log.debug("[RedisCache] Cache HIT: retrieved {} squad groups", cachedGroups.get().size());
-            return cachedGroups.get();
-        }
-
-        if (jdbcTemplate == null) {
-            return Collections.emptyList();
-        }
-        try {
-            List<SplitGroup> groups = jdbcTemplate.query(SELECT_ALL_GROUPS, (rs, rowNum) -> {
-                String groupId = rs.getString("id");
-                List<SplitUser> members = jdbcTemplate.query(
-                        SELECT_GROUP_MEMBERS,
-                        this::mapRowToUser, groupId
-                );
-                return new SplitGroup(
-                        groupId,
-                        rs.getString("name"),
-                        rs.getString("description"),
-                        members,
-                        rs.getTimestamp("created_at").toInstant()
-                );
-            });
-            cache.serializeAndSet(REDIS_KEY_SPLIT_GROUPS, groups, objectMapper::writeValueAsString, SPLIT_CATALOG_TTL);
-            return groups;
-        } catch (Exception e) {
-            log.warn("Error listing groups from PostgreSQL: {}", e.getMessage());
-            return Collections.emptyList();
-        }
-    }
-
-    @Override
-    public Optional<SplitGroup> getGroup(String id) {
-        if (id == null || jdbcTemplate == null) return Optional.empty();
-        try {
-            List<SplitGroup> list = jdbcTemplate.query(SELECT_GROUP_BY_ID, (rs, rowNum) -> {
-                String groupId = rs.getString("id");
-                List<SplitUser> members = jdbcTemplate.query(
-                        SELECT_GROUP_MEMBERS,
-                        this::mapRowToUser, groupId
-                );
-                return new SplitGroup(
-                        groupId,
-                        rs.getString("name"),
-                        rs.getString("description"),
-                        members,
-                        rs.getTimestamp("created_at").toInstant()
-                );
-            }, id);
-            if (!list.isEmpty()) return Optional.of(list.get(0));
-        } catch (Exception e) {
-            log.warn("Error getting group {} from PostgreSQL: {}", id, e.getMessage());
-        }
-        return Optional.empty();
+    @Transactional
+    public List<SplitUser> listUsers(UserProfile caller) {
+        String self = memberFor(caller).id();
+        return jdbc.query(SELECT_ALL_USERS, SplitMoneyServiceImpl::mapUser).stream()
+                .map(u -> u.id().equals(self) ? u : withoutContact(u)).toList();
     }
 
     @Override
     @Transactional
-    public SplitGroup createGroup(String name, String description, List<String> memberUserIds) {
-        if (jdbcTemplate == null) {
-            throw new IllegalStateException("Database connection required for creating squad groups");
-        }
-        String groupId = "grp-" + UUID.randomUUID().toString().substring(0, 8);
-        List<SplitUser> members = (memberUserIds != null ? memberUserIds : List.<String>of())
-                .stream()
-                .map(this::getUser)
-                .filter(Optional::isPresent)
-                .map(Optional::get)
-                .collect(Collectors.toList());
+    public List<SplitGroup> listGroups(UserProfile caller) {
+        String self = memberFor(caller).id();
+        return jdbc.query(SELECT_GROUPS_OF_USER, (rs, i) -> new SplitGroup(rs.getString("id"), rs.getString("name"),
+                rs.getString("description"), List.of(), rs.getTimestamp("created_at").toInstant()), self)
+                .stream().map(g -> new SplitGroup(g.id(), g.name(), g.description(), membersOf(g.id()), g.createdAt())).toList();
+    }
 
-        if (members.isEmpty()) {
-            members = listUsers();
-        }
-
+    @Override
+    @Transactional
+    public SplitGroup createGroup(UserProfile caller, String name, String description, List<String> memberIds) {
+        if (name == null || name.isBlank()) throw ApiException.badRequest("The group needs a name.");
+        Set<String> ids = new LinkedHashSet<>(List.of(memberFor(caller).id()));
+        if (memberIds != null) ids.addAll(memberIds);
+        members(ids);
+        String id = "grp-" + UUID.randomUUID();
         Instant now = Instant.now();
-        jdbcTemplate.update(
-                INSERT_GROUP,
-                groupId, name, description, Timestamp.from(now)
-        );
-        for (SplitUser u : members) {
-            jdbcTemplate.update(
-                    INSERT_GROUP_MEMBER_IF_NOT_EXISTS,
-                    groupId, u.id()
-            );
-        }
-        log.info("Created split group '{}' (id={}) with {} members", name, groupId, members.size());
-        cache.evict(REDIS_KEY_SPLIT_GROUPS);
-        return new SplitGroup(groupId, name, description, members, now);
+        jdbc.update(INSERT_GROUP, id, name.trim(), description, Timestamp.from(now));
+        ids.forEach(member -> jdbc.update(INSERT_GROUP_MEMBER_IF_NOT_EXISTS, id, member));
+        return new SplitGroup(id, name.trim(), description, membersOf(id), now);
     }
 
     @Override
     @Transactional
-    public SplitExpense splitBill(
-            String name,
-            double totalAmount,
-            String paidByUserId,
-            List<String> memberUserIds,
-            String referenceType,
-            String referenceId
-    ) {
-        if (jdbcTemplate == null) {
-            throw new IllegalStateException("Database connection required for bill splitting");
+    public SplitExpense splitBill(UserProfile caller, String name, BigDecimal total, List<String> memberIds,
+                                  String referenceType, String referenceId) {
+        if (name == null || name.isBlank()) throw ApiException.badRequest("The bill needs a name.");
+        if (total == null || total.signum() <= 0 || total.stripTrailingZeros().scale() > 2 || total.compareTo(MAX_TOTAL) > 0) {
+            throw ApiException.badRequest("Enter the total of the bill, up to $10,000.");
+        }
+        if (memberIds == null || memberIds.isEmpty()) throw ApiException.badRequest("Choose who shares the bill.");
+        SplitUser payer = memberFor(caller);
+        List<SplitUser> members = members(new LinkedHashSet<>(memberIds));
+        if (members.stream().allMatch(m -> m.id().equals(payer.id()))) {
+            throw ApiException.badRequest("Choose at least one other person.");
         }
 
-        SplitUser payer = getUser(paidByUserId).orElseGet(() -> listUsers().stream().findFirst().orElseThrow(
-                () -> new IllegalStateException("Payer not found and no squad users available in database")
-        ));
+        long cents = total.movePointRight(2).longValueExact();
+        int count = members.size();
+        if (cents < count) throw ApiException.badRequest("The bill is too small to split between " + count + " people.");
 
-        List<SplitUser> participants = (memberUserIds != null && !memberUserIds.isEmpty())
-                ? memberUserIds.stream().map(this::getUser).filter(Optional::isPresent).map(Optional::get).toList()
-                : listUsers();
-
-        if (participants.isEmpty()) {
-            participants = List.of(payer);
-        }
-
-        int count = participants.size();
-        double equalShare = Math.round((totalAmount / count) * 100.0) / 100.0;
-
+        String id = "EXP-" + UUID.randomUUID();
+        Instant now = Instant.now();
+        String type = referenceType == null || referenceType.isBlank() ? "CUSTOM" : referenceType;
+        jdbc.update(INSERT_EXPENSE, id, null, name.trim(), total, payer.id(), payer.getFullName(),
+                SplitExpenseType.EQUAL.name(), type, referenceId, Timestamp.from(now));
         List<UserShare> shares = new ArrayList<>();
-        Instant now = Instant.now();
-        String expenseId = "EXP-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-
-        for (SplitUser user : participants) {
-            boolean isPayer = user.id().equals(payer.id());
-            shares.add(new UserShare(
-                    user.id(),
-                    user.getFullName(),
-                    equalShare,
-                    isPayer,
-                    isPayer ? "HOST_DIRECT" : "PENDING",
-                    isPayer ? now : null
-            ));
+        for (int i = 0; i < count; i++) {
+            SplitUser member = members.get(i);
+            // The first few people pay one cent more, so the shares add up exactly.
+            BigDecimal amount = BigDecimal.valueOf(cents / count + (i < cents % count ? 1 : 0), 2);
+            boolean host = member.id().equals(payer.id());
+            UserShare share = new UserShare(member.id(), member.getFullName(), amount, host, host ? "HOST_DIRECT" : "PENDING",
+                    host ? now : null);
+            jdbc.update(INSERT_SHARE, "SHR-" + UUID.randomUUID(), id, share.userId(), share.userName(), amount, host,
+                    share.paymentMethod(), host ? Timestamp.from(now) : null);
+            shares.add(share);
         }
-
-        jdbcTemplate.update(
-                INSERT_EXPENSE,
-                expenseId, "grp-imax-squad", name, totalAmount, payer.id(), payer.getFullName(),
-                SplitExpenseType.EQUAL.name(), referenceType != null ? referenceType : "CUSTOM",
-                referenceId != null ? referenceId : "REF-GEN", Timestamp.from(now)
-        );
-
-        for (UserShare share : shares) {
-            String shareId = "SHR-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-            jdbcTemplate.update(
-                    INSERT_SHARE,
-                    shareId, expenseId, share.userId(), share.userName(), share.shareAmount(),
-                    share.isPaid(), share.paymentMethod(), share.paidAt() != null ? Timestamp.from(share.paidAt()) : null
-            );
-        }
-
-        log.info("Split expense '{}' (${}) among {} participants (share: ${})",
-                name, totalAmount, count, equalShare);
-        cache.evict(REDIS_KEY_SPLIT_EXPENSES);
-        for (SplitUser user : participants) {
-            cache.evict(REDIS_KEY_SPLIT_BALANCES_PREFIX + user.id());
-        }
-        return new SplitExpense(expenseId, name, totalAmount, payer.id(), payer.getFullName(),
-                SplitExpenseType.EQUAL, "grp-imax-squad", referenceType, referenceId, shares, now);
-    }
-
-    @Override
-    public List<SplitExpense> listExpenses() {
-        Optional<List<SplitExpense>> cachedExpenses = cache.getAndDeserialize(
-                REDIS_KEY_SPLIT_EXPENSES, raw -> objectMapper.readValue(raw, new TypeReference<List<SplitExpense>>() {}));
-        if (cachedExpenses.isPresent() && !cachedExpenses.get().isEmpty()) {
-            log.debug("[RedisCache] Cache HIT: retrieved {} split expenses", cachedExpenses.get().size());
-            return cachedExpenses.get();
-        }
-
-        if (jdbcTemplate == null) {
-            return Collections.emptyList();
-        }
-        try {
-            // Batch load all shares in a single query to eliminate N+1 round-trips
-            Map<String, List<UserShare>> sharesByExpenseId = new HashMap<>();
-            jdbcTemplate.query(
-                    SELECT_ALL_SHARES,
-                    rs -> {
-                        String expenseId = rs.getString("expense_id");
-                        Instant paidAt = rs.getTimestamp("paid_at") != null
-                                ? rs.getTimestamp("paid_at").toInstant()
-                                : null;
-                        UserShare share = new UserShare(
-                                rs.getString("user_id"),
-                                rs.getString("user_name"),
-                                rs.getDouble("share_amount"),
-                                rs.getBoolean("is_paid"),
-                                rs.getString("payment_method"),
-                                paidAt
-                        );
-                        sharesByExpenseId.computeIfAbsent(expenseId, k -> new ArrayList<>()).add(share);
-                    }
-            );
-
-            List<SplitExpense> expenses = jdbcTemplate.query(
-                    SELECT_ALL_EXPENSES,
-                    (rs, rowNum) -> {
-                        String expId = rs.getString("id");
-                        List<UserShare> shares = sharesByExpenseId.getOrDefault(expId, Collections.emptyList());
-                        return new SplitExpense(
-                                expId,
-                                rs.getString("name"),
-                                rs.getDouble("total_amount"),
-                                rs.getString("paid_by_user_id"),
-                                rs.getString("paid_by_user_name"),
-                                SplitExpenseType.valueOf(rs.getString("expense_type")),
-                                rs.getString("group_id"),
-                                rs.getString("reference_type"),
-                                rs.getString("reference_id"),
-                                shares,
-                                rs.getTimestamp("created_at").toInstant()
-                        );
-                    }
-            );
-            cache.serializeAndSet(REDIS_KEY_SPLIT_EXPENSES, expenses, objectMapper::writeValueAsString, SPLIT_LEDGER_TTL);
-            return expenses;
-        } catch (Exception e) {
-            log.warn("Error reading expenses from PostgreSQL: {}", e.getMessage());
-            return Collections.emptyList();
-        }
-    }
-
-    @Override
-    public Optional<SplitExpense> getExpense(String id) {
-        if (id == null || jdbcTemplate == null) return Optional.empty();
-        try {
-            List<SplitExpense> list = jdbcTemplate.query(
-                    SELECT_EXPENSE_BY_ID,
-                    (rs, rowNum) -> {
-                        String expId = rs.getString("id");
-                        List<UserShare> shares = jdbcTemplate.query(
-                                SELECT_SHARES_BY_EXPENSE_ID,
-                                this::mapRowToShare, expId
-                        );
-                        return new SplitExpense(
-                                expId,
-                                rs.getString("name"),
-                                rs.getDouble("total_amount"),
-                                rs.getString("paid_by_user_id"),
-                                rs.getString("paid_by_user_name"),
-                                SplitExpenseType.valueOf(rs.getString("expense_type")),
-                                rs.getString("group_id"),
-                                rs.getString("reference_type"),
-                                rs.getString("reference_id"),
-                                shares,
-                                rs.getTimestamp("created_at").toInstant()
-                        );
-                    },
-                    id
-            );
-            if (!list.isEmpty()) return Optional.of(list.get(0));
-        } catch (Exception e) {
-            log.warn("Error getting expense {} from PostgreSQL: {}", id, e.getMessage());
-        }
-        return Optional.empty();
+        return new SplitExpense(id, name.trim(), total, payer.id(), payer.getFullName(), SplitExpenseType.EQUAL, null, type,
+                referenceId, shares, now);
     }
 
     @Override
     @Transactional
-    public UserShare settleShare(String expenseId, String debtorUserId, String paymentMethod) {
-        if (jdbcTemplate == null) {
-            throw new IllegalStateException("Database connection required for share settlement");
-        }
-
-        SplitExpense expense = getExpense(expenseId)
-                .orElseThrow(() -> new IllegalArgumentException("Expense not found: " + expenseId));
-
-        UserShare targetShare = expense.shares().stream()
-                .filter(s -> s.userId().equals(debtorUserId))
-                .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("User " + debtorUserId + " is not a participant in expense " + expenseId));
-
-        if (targetShare.isPaid()) {
-            return targetShare;
-        }
-
-        PaymentGatewayAdapter adapter = paymentAdapterRegistry.getAdapter(paymentMethod);
-        PaymentResult paymentResult = adapter.processPayment(
-                expenseId + "-" + debtorUserId,
-                targetShare.shareAmount(),
-                "Split settlement for " + expense.name()
-        );
-        if (!paymentResult.success()) {
-            throw new IllegalStateException("Settlement Gateway Error: " + paymentResult.message());
-        }
-        log.info("Settled share ${} for {} via adapter [{}] (txn={})",
-                targetShare.shareAmount(), targetShare.userName(), adapter.getProviderName(), paymentResult.transactionId());
-
-        String method = adapter.getProviderName().contains("WALLET") ? "WALLET" : "STRIPE_CARD";
-
-        Instant now = Instant.now();
-        jdbcTemplate.update(
-                UPDATE_SHARE_SETTLED,
-                method, Timestamp.from(now), expenseId, debtorUserId
-        );
-        log.info("Share settled: expense={}, user={}, method={}", expenseId, debtorUserId, method);
-        cache.evict(REDIS_KEY_SPLIT_EXPENSES,
-                REDIS_KEY_SPLIT_BALANCES_PREFIX + debtorUserId,
-                REDIS_KEY_SPLIT_BALANCES_PREFIX + expense.paidByUserId());
-
-        return targetShare.withPayment(method);
+    public List<SplitExpense> listExpenses(UserProfile caller) {
+        return expensesOf(memberFor(caller).id());
     }
 
     @Override
-    public SplitBalanceSummary getUserBalances(String userId) {
-        if (userId == null) {
-            return new SplitBalanceSummary("UNKNOWN", 0.0, 0.0, 0.0, Map.of());
+    @Transactional
+    public UserShare settle(UserProfile caller, String expenseId, PaymentMethod method) {
+        if (method != PaymentMethod.WALLET && method != PaymentMethod.CARD) throw ApiException.badRequest("Pay with WALLET or CARD.");
+        SplitUser debtor = memberFor(caller);
+        UserShare share = jdbc.query(SELECT_SHARE_FOR_UPDATE, SplitMoneyServiceImpl::mapShare, expenseId, debtor.id())
+                .stream().findFirst().orElseThrow(() -> ApiException.notFound("You have no share in this bill."));
+        if (share.isPaid()) throw ApiException.conflict("You have already settled this share.");
+
+        Map<String, Object> expense = jdbc.queryForMap("SELECT name, paid_by_user_id FROM split_expenses WHERE id = ?", expenseId);
+        String hostId = accountOf((String) expense.get("paid_by_user_id"));
+        String label = "Share of " + expense.get("name");
+
+        wallets.lockAll(caller.userId(), hostId);
+        PaymentGatewayAdapter adapter = payments.get(method);
+        String reference = adapter.charge(caller.userId(), expenseId, share.shareAmount(), label);
+        if (adapter.external()) {
+            AfterCommit.onRollback(() -> adapter.refund(caller.userId(), reference, share.shareAmount(), label + " failed"));
         }
+        wallets.credit(hostId, share.shareAmount(), "SPLIT_RECEIVED", label + " from " + caller.fullName());
 
-        Optional<SplitBalanceSummary> cachedBalance = cache.getAndDeserialize(
-                REDIS_KEY_SPLIT_BALANCES_PREFIX + userId, raw -> objectMapper.readValue(raw, SplitBalanceSummary.class));
-        if (cachedBalance.isPresent()) {
-            log.debug("[RedisCache] Cache HIT: balance summary for user {}", userId);
-            return cachedBalance.get();
-        }
+        Instant now = Instant.now();
+        jdbc.update(UPDATE_SHARE_SETTLED, method.name(), Timestamp.from(now), expenseId, debtor.id());
+        return new UserShare(share.userId(), share.userName(), share.shareAmount(), true, method.name(), now);
+    }
 
-        double paidForOthers = 0.0;
-        double owedToOthers = 0.0;
-        Map<String, Double> balancesWithFriends = new HashMap<>();
-
-        for (SplitExpense exp : listExpenses()) {
-            boolean isPayer = exp.paidByUserId().equals(userId);
-            for (UserShare s : exp.shares()) {
-                if (isPayer && !s.userId().equals(userId)) {
-                    if (!s.isPaid()) {
-                        paidForOthers += s.shareAmount();
-                        balancesWithFriends.merge(s.userName(), s.shareAmount(), Double::sum);
-                    }
-                } else if (!isPayer && s.userId().equals(userId)) {
-                    if (!s.isPaid()) {
-                        owedToOthers += s.shareAmount();
-                        balancesWithFriends.merge(exp.paidByUserName(), -s.shareAmount(), Double::sum);
-                    }
+    @Override
+    @Transactional
+    public SplitBalanceSummary balances(UserProfile caller) {
+        String self = memberFor(caller).id();
+        BigDecimal owedToMe = BigDecimal.ZERO;
+        BigDecimal owedByMe = BigDecimal.ZERO;
+        Map<String, BigDecimal> friends = new HashMap<>();
+        for (SplitExpense expense : expensesOf(self)) {
+            boolean host = expense.paidByUserId().equals(self);
+            for (UserShare share : expense.shares()) {
+                if (share.isPaid() || share.userId().equals(self) == host) continue;
+                if (host) {
+                    owedToMe = owedToMe.add(share.shareAmount());
+                    friends.merge(share.userName(), share.shareAmount(), BigDecimal::add);
+                } else {
+                    owedByMe = owedByMe.add(share.shareAmount());
+                    friends.merge(expense.paidByUserName(), share.shareAmount().negate(), BigDecimal::add);
                 }
             }
         }
-
-        double net = Math.round((paidForOthers - owedToOthers) * 100.0) / 100.0;
-        SplitBalanceSummary summary = new SplitBalanceSummary(
-                userId,
-                Math.round(paidForOthers * 100.0) / 100.0,
-                Math.round(owedToOthers * 100.0) / 100.0,
-                net,
-                balancesWithFriends
-        );
-
-        cache.serializeAndSet(REDIS_KEY_SPLIT_BALANCES_PREFIX + userId, summary,
-                objectMapper::writeValueAsString, SPLIT_LEDGER_TTL);
-
-        return summary;
+        return new SplitBalanceSummary(self, owedToMe, owedByMe, owedToMe.subtract(owedByMe), friends);
     }
 
-    private SplitUser mapRowToUser(ResultSet rs, int rowNum) throws SQLException {
-        return new SplitUser(
-                rs.getString("id"),
-                rs.getString("first_name"),
-                rs.getString("last_name"),
-                rs.getString("email"),
-                rs.getString("phone"),
-                rs.getString("avatar_url")
-        );
+    // ------------------------------------------------------------------ helpers
+
+    /** The caller's entry in the squad directory, created on first use. */
+    private SplitUser memberFor(UserProfile caller) {
+        List<SplitUser> found = jdbc.query(SELECT_USER_FOR_ACCOUNT, SplitMoneyServiceImpl::mapUser,
+                caller.userId(), caller.email(), caller.userId());
+        if (!found.isEmpty()) return found.get(0);
+        String[] name = caller.fullName().trim().split("\\s+", 2);
+        jdbc.update(INSERT_USER_IF_NOT_EXISTS, caller.userId(), name[0], name.length > 1 ? name[1] : "", caller.email(), null,
+                caller.avatarUrl());
+        return jdbc.query(SELECT_USER_BY_ID, SplitMoneyServiceImpl::mapUser, caller.userId()).get(0);
     }
 
-    private UserShare mapRowToShare(ResultSet rs, int rowNum) throws SQLException {
-        Timestamp paidAtTs = rs.getTimestamp("paid_at");
-        return new UserShare(
-                rs.getString("user_id"),
-                rs.getString("user_name"),
-                rs.getDouble("share_amount"),
-                rs.getBoolean("is_paid"),
-                rs.getString("payment_method"),
-                paidAtTs != null ? paidAtTs.toInstant() : null
-        );
+    private String accountOf(String memberId) {
+        UserProfile account = auth.findById(memberId);
+        if (account == null) {
+            account = jdbc.query(SELECT_USER_BY_ID, SplitMoneyServiceImpl::mapUser, memberId).stream().findFirst()
+                    .map(m -> auth.findProfileByEmail(m.email())).orElse(null);
+        }
+        if (account == null) throw ApiException.conflict("The person who paid has no account to receive the money.");
+        return account.userId();
+    }
+
+    private List<SplitUser> members(Set<String> ids) {
+        if (ids.size() > MAX_MEMBERS) throw ApiException.badRequest("At most " + MAX_MEMBERS + " people can share.");
+        return ids.stream().map(id -> jdbc.query(SELECT_USER_BY_ID, SplitMoneyServiceImpl::mapUser, id).stream().findFirst()
+                .orElseThrow(() -> ApiException.badRequest("One of these people does not exist."))).toList();
+    }
+
+    private List<SplitUser> membersOf(String groupId) {
+        return jdbc.query(SELECT_GROUP_MEMBERS, SplitMoneyServiceImpl::mapUser, groupId).stream()
+                .map(SplitMoneyServiceImpl::withoutContact).toList();
+    }
+
+    private List<SplitExpense> expensesOf(String memberId) {
+        Map<String, List<UserShare>> shares = new HashMap<>();
+        jdbc.query(SELECT_SHARES_OF_USERS_EXPENSES, rs -> {
+            shares.computeIfAbsent(rs.getString("expense_id"), k -> new ArrayList<>()).add(mapShare(rs, 0));
+        }, memberId, memberId);
+        return jdbc.query(SELECT_EXPENSES_OF_USER, (rs, i) -> new SplitExpense(rs.getString("id"), rs.getString("name"),
+                rs.getBigDecimal("total_amount"), rs.getString("paid_by_user_id"), rs.getString("paid_by_user_name"),
+                SplitExpenseType.valueOf(rs.getString("expense_type")), rs.getString("group_id"), rs.getString("reference_type"),
+                rs.getString("reference_id"), shares.getOrDefault(rs.getString("id"), List.of()),
+                rs.getTimestamp("created_at").toInstant()), memberId, memberId);
+    }
+
+    private static SplitUser withoutContact(SplitUser u) {
+        return new SplitUser(u.id(), u.firstName(), u.lastName(), null, null, u.avatarUrl());
+    }
+
+    private static SplitUser mapUser(ResultSet rs, int row) throws SQLException {
+        return new SplitUser(rs.getString("id"), rs.getString("first_name"), rs.getString("last_name"), rs.getString("email"),
+                rs.getString("phone"), rs.getString("avatar_url"));
+    }
+
+    private static UserShare mapShare(ResultSet rs, int row) throws SQLException {
+        Timestamp paid = rs.getTimestamp("paid_at");
+        return new UserShare(rs.getString("user_id"), rs.getString("user_name"), rs.getBigDecimal("share_amount"),
+                rs.getBoolean("is_paid"), rs.getString("payment_method"), paid == null ? null : paid.toInstant());
     }
 }

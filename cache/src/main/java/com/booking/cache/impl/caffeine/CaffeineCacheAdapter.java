@@ -147,7 +147,8 @@ public class CaffeineCacheAdapter<K,V> implements Cache<K,V> {
      */
     @Override
     public long getTimeToLive(K key) {
-        CacheEntry<V> cacheEntry = caffeineCache.getIfPresent(key);
-        return cacheEntry == null ? 0 : cacheEntry.getTtlMs();
+        return caffeineCache.policy().expireVariably()
+                .map(expiry -> expiry.getExpiresAfter(key, TimeUnit.MILLISECONDS).orElse(0))
+                .orElse(0L);
     }
 }

@@ -1,105 +1,63 @@
 package com.skills.ai.patterns.template;
 
+import com.skills.ai.auth.AuthService.UserProfile;
+import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
 import com.skills.ai.patterns.adapter.PaymentGatewayAdapter;
-import com.skills.ai.patterns.adapter.PaymentResult;
+import com.skills.ai.patterns.adapter.PaymentMethod;
+import com.skills.ai.util.AfterCommit;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import java.time.Instant;
-import java.util.Map;
+import java.math.BigDecimal;
 
 /**
- * Template Method Pattern Abstract Class:
- * Defines the invariant skeleton of cinema transactional workflows (validation,
- * distributed lock leases, pricing calculation, payment authorization, artifact issuance,
- * and event pub-sub notification) while delegating specific domain steps to subclasses.
+ * Template Method: every purchase runs the same steps in one database transaction.
+ * reserve -> price -> charge -> record. Any failure rolls back the reservation and a wallet
+ * debit; a charge outside the database is refunded explicitly.
  */
 @Slf4j
-public abstract class OrderProcessingTemplate<TRequest, TArtifact> {
+public abstract class OrderProcessingTemplate<Q, A> {
 
-    protected final PaymentGatewayAdapter paymentAdapter;
+    private final PaymentAdapterRegistry payments;
+    private final TransactionTemplate transaction;
 
-    protected OrderProcessingTemplate(PaymentGatewayAdapter paymentAdapter) {
-        this.paymentAdapter = paymentAdapter;
+    protected OrderProcessingTemplate(PaymentAdapterRegistry payments, TransactionTemplate transaction) {
+        this.payments = payments;
+        this.transaction = transaction;
     }
 
-    /**
-     * The Template Method (final to prevent breaking the invariant sequence).
-     */
-    public final TemplateExecutionResult<TArtifact> processOrder(TRequest request, String paymentMethod) {
-        long startTime = System.currentTimeMillis();
-        String orderRef = generateOrderReference(request);
-        log.info("[TemplateMethod] Starting order workflow: ref={}", orderRef);
+    public final A process(UserProfile buyer, Q request, PaymentMethod method) {
+        return transaction.execute(status -> {
+            String reference = newReference();
+            reserve(buyer, reference, request);
+            BigDecimal amount = price(buyer, request);
+            String paymentReference = charge(buyer, reference, amount, method, describe(request));
+            return record(buyer, reference, request, amount, method, paymentReference);
+        });
+    }
 
-        // Step 1: Pre-execution validation (Primitive hook)
-        validateRequest(request);
+    protected abstract String newReference();
 
-        // Step 2: Distributed lock lease acquisition (Primitive hook)
-        String lockToken = acquireResourceLock(request);
+    /** Claims what is being bought. Nothing to do when stock is not limited. */
+    protected void reserve(UserProfile buyer, String reference, Q request) {}
 
-        try {
-            // Step 3: Compute final pricing with promos / discounts (Primitive hook)
-            double calculatedAmount = calculatePricing(request);
+    protected abstract BigDecimal price(UserProfile buyer, Q request);
 
-            // Step 4: Authorize and debit payment using the Adapter Pattern
-            PaymentGatewayAdapter adapter = resolvePaymentAdapter(paymentMethod);
-            PaymentResult payment = adapter.processPayment(orderRef, calculatedAmount, getPaymentDescription(request));
-            if (!payment.success()) {
-                throw new IllegalStateException("Payment authorization declined: " + payment.message());
-            }
+    protected abstract String describe(Q request);
 
-            // Step 5: Generate domain artifact (Primitive hook)
-            TArtifact artifact = generateArtifact(request, payment, lockToken);
+    protected abstract A record(UserProfile buyer, String reference, Q request, BigDecimal amount,
+                                PaymentMethod method, String paymentReference);
 
-            // Step 6: Pub-Sub event broadcast (Hook step)
-            publishLifecycleEvent(artifact);
-
-            // Step 7: Record APM telemetry trace (Hook step)
-            recordTrace(orderRef, System.currentTimeMillis() - startTime);
-
-            log.info("[TemplateMethod] Workflow completed successfully: ref={}", orderRef);
-            return new TemplateExecutionResult<>(true, orderRef, artifact, payment, null, Instant.now());
-
-        } catch (Exception ex) {
-            log.error("[TemplateMethod] Workflow aborted for ref={}: {}", orderRef, ex.getMessage());
-            onFailureRollback(request, lockToken, ex);
-            return new TemplateExecutionResult<>(false, orderRef, null, null, ex.getMessage(), Instant.now());
+    private String charge(UserProfile buyer, String reference, BigDecimal amount, PaymentMethod method, String description) {
+        if (amount.signum() == 0) return null;
+        PaymentGatewayAdapter adapter = payments.get(method);
+        String paymentReference = adapter.charge(buyer.userId(), reference, amount, description);
+        if (adapter.external()) {
+            AfterCommit.onRollback(() -> {
+                log.warn("Order {} failed after payment; refunding {}", reference, paymentReference);
+                adapter.refund(buyer.userId(), paymentReference, amount, "Order " + reference + " could not be completed");
+            });
         }
+        return paymentReference;
     }
-
-    // --- Primitive Operations / Hooks implemented by subclasses ---
-
-    protected abstract String generateOrderReference(TRequest request);
-
-    protected abstract void validateRequest(TRequest request);
-
-    protected abstract String acquireResourceLock(TRequest request);
-
-    protected abstract double calculatePricing(TRequest request);
-
-    protected abstract String getPaymentDescription(TRequest request);
-
-    protected abstract TArtifact generateArtifact(TRequest request, PaymentResult payment, String lockToken);
-
-    protected abstract void publishLifecycleEvent(TArtifact artifact);
-
-    protected PaymentGatewayAdapter resolvePaymentAdapter(String paymentMethod) {
-        return paymentAdapter;
-    }
-
-    protected void onFailureRollback(TRequest request, String lockToken, Exception error) {
-        // Default hook for compensatory rollback
-    }
-
-    protected void recordTrace(String orderRef, long durationMs) {
-        log.debug("Telemetry span recorded for orderRef={} duration={}ms", orderRef, durationMs);
-    }
-
-    public record TemplateExecutionResult<TArtifact>(
-            boolean success,
-            String orderReference,
-            TArtifact artifact,
-            PaymentResult payment,
-            String errorMessage,
-            Instant timestamp
-    ) {}
 }

@@ -1,37 +1,19 @@
-const BASE_URL = 'http://localhost:8080/groups';
+import { Expense, Group } from '@app/schema/types';
+import { request } from '@app/client/http';
 
-export async function createGroup(name: string, description: string) {
-    const response = await fetch(BASE_URL, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            name,
-            description
-        }),
-    });
-    if (!response.ok) {
-        const errorText = await response.text();
-        console.error('Failed to create group:', response.status, errorText);
-        throw new Error('Failed to create group');
-    }
+export function getGroups(): Promise<Group[]> {
+    return request<Group[]>('/groups');
 }
 
-export async function joinGroup(groupCode: string) {
-    const response = await fetch(`${BASE_URL}/joinGroup`, {
-        method: 'PUT',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            groupCode
-        }),
-    });
-    
-    if (!response.ok) {
-        const errorText = await response.text();
-        console.error('Failed to join group:', response.status, errorText);
-        throw new Error('Failed to join group');
-    }
+export function createGroup(name: string, description: string): Promise<Group> {
+    return request<Group>('/groups', 'POST', { name, description });
+}
+
+/** Joins as the logged-in user. */
+export function joinGroup(groupCode: string): Promise<void> {
+    return request('/groups/joinGroup', 'PUT', { groupCode });
+}
+
+export function getGroupExpenses(groupId: string): Promise<Expense[]> {
+    return request<Expense[]>(`/expenses/groups/${encodeURIComponent(groupId)}`);
 }

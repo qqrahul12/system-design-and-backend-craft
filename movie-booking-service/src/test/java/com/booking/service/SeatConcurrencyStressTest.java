@@ -1,34 +1,28 @@
 package com.booking.service;
 
+import com.booking.MovieBookingApplication;
+import com.booking.entity.SeatStatus;
 import com.booking.entity.ShowSeatEntity;
+import com.booking.exception.SeatNotFoundException;
 import com.booking.repository.ShowSeatRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.autoconfigure.domain.EntityScan;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest
+@SpringBootTest(classes = MovieBookingApplication.class)
 public class SeatConcurrencyStressTest {
-
-    @SpringBootApplication
-    @org.springframework.context.annotation.Import(com.booking.config.AsyncBookingConfig.class)
-    @EntityScan(basePackages = "com.booking.entity")
-    @EnableJpaRepositories(basePackages = "com.booking.repository")
-    static class TestConfig {}
-
-    @org.springframework.boot.test.mock.mockito.MockBean
-    private org.redisson.api.RedissonClient redissonClient;
 
     @Autowired
     private SeatReservationService seatReservationService;
@@ -44,9 +38,8 @@ public class SeatConcurrencyStressTest {
                 .showId("SHOW_6PM")
                 .seatNumber("A1")
                 .seatCategory("VIP")
-                .status("AVAILABLE")
-                .price(15.0)
-                .version(0L)
+                .status(SeatStatus.AVAILABLE)
+                .price(new BigDecimal("15.00"))
                 .build();
         showSeatRepository.save(seat);
     }
@@ -64,11 +57,12 @@ public class SeatConcurrencyStressTest {
         AtomicInteger rejectedCount = new AtomicInteger(0);
 
         for (int i = 0; i < threads; i++) {
+            String user = "user-" + i;
             executor.submit(() -> {
                 readyLatch.countDown();
                 try {
                     startLatch.await();
-                    seatReservationService.reserveShowSeatOptimistic("SHOW_6PM", "A1");
+                    seatReservationService.reserveShowSeatOptimistic("SHOW_6PM", "A1", user);
                     successCount.incrementAndGet();
                 } catch (Exception e) {
                     rejectedCount.incrementAndGet();
@@ -102,11 +96,12 @@ public class SeatConcurrencyStressTest {
         AtomicInteger rejectedCount = new AtomicInteger(0);
 
         for (int i = 0; i < threads; i++) {
+            String user = "user-" + i;
             executor.submit(() -> {
                 readyLatch.countDown();
                 try {
                     startLatch.await();
-                    seatReservationService.reserveShowSeatPessimistic("SHOW_6PM", "A1");
+                    seatReservationService.reserveShowSeatPessimistic("SHOW_6PM", "A1", user);
                     successCount.incrementAndGet();
                 } catch (Exception e) {
                     rejectedCount.incrementAndGet();
@@ -125,5 +120,40 @@ public class SeatConcurrencyStressTest {
 
         assertEquals(1, successCount.get(), "Only 1 thread should successfully reserve Seat A1 for SHOW_6PM!");
         assertEquals(99, rejectedCount.get(), "99 threads should be rejected!");
+    }
+
+    @Test
+    @DisplayName("A hold records its owner, blocks others until it expires, and can then be taken over")
+    void expiredHoldCanBeTakenOver() {
+        ShowSeatEntity held = seatReservationService.reserveShowSeatOptimistic("SHOW_6PM", "A1", "alice");
+        assertEquals("alice", held.getReservedBy());
+        long seconds = Duration.between(Instant.now(), held.getHoldExpiresAt()).toSeconds();
+        assertTrue(seconds > 590 && seconds <= 600, "default hold is 10 minutes, was " + seconds + "s");
+        assertThrows(SeatNotFoundException.class, () -> seatReservationService.reserveShowSeatOptimistic("SHOW_6PM", "A1", "bob"));
+        assertThrows(SeatNotFoundException.class, () -> seatReservationService.reserveShowSeatPessimistic("SHOW_6PM", "A1", "bob"));
+
+        expireHold();
+
+        assertEquals("bob", seatReservationService.reserveShowSeatOptimistic("SHOW_6PM", "A1", "bob").getReservedBy());
+    }
+
+    @Test
+    @DisplayName("The sweeper frees expired holds and leaves live ones alone")
+    void sweeperReleasesOnlyExpiredHolds() {
+        seatReservationService.reserveShowSeatOptimistic("SHOW_6PM", "A1", "alice");
+        assertEquals(0, seatReservationService.releaseExpiredHolds());
+
+        expireHold();
+
+        assertEquals(1, seatReservationService.releaseExpiredHolds());
+        ShowSeatEntity seat = showSeatRepository.findByShowIdAndSeatNumber("SHOW_6PM", "A1").orElseThrow();
+        assertEquals(SeatStatus.AVAILABLE, seat.getStatus());
+        assertNull(seat.getReservedBy());
+    }
+
+    private void expireHold() {
+        ShowSeatEntity seat = showSeatRepository.findByShowIdAndSeatNumber("SHOW_6PM", "A1").orElseThrow();
+        seat.setHoldExpiresAt(Instant.now().minusSeconds(1));
+        showSeatRepository.save(seat);
     }
 }

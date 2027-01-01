@@ -47,7 +47,7 @@ class DomainInterfacesTest {
         // 4. Create Promotion Definition
         PromotionDefinition promo = new DefaultPromotionDefinition(
                 "promo_summer", "tenant_alpha", "Summer Sale", "AUTOMATIC", null, 1, false,
-                "CART_DISCOUNT", condition, List.of(action), Instant.now(), Instant.now().plusSeconds(86400), true
+                "CART_DISCOUNT", condition, List.of(action), Instant.now(), Instant.now().plusSeconds(86400), true, null, null
         );
         assertEquals("promo_summer", promo.getPromotionId());
         assertTrue(promo.isActive());

@@ -2,21 +2,15 @@ package com.payment.client;
 
 import com.payment.dto.PaymentResponse;
 
+import java.math.BigDecimal;
+
 public interface PaymentGatewayClient {
 
-    /**
-     * Executes payment transaction against external gateway adapter.
-     */
-    PaymentResponse processPayment(String bookingId, double amount);
+    PaymentResponse processPayment(String orderReference, BigDecimal amount);
 
-    /**
-     * Returns payment provider name (e.g. STRIPE, RAZORPAY, PAYTM).
-     */
-    String getProviderName();
+    void refundPayment(String transactionId, BigDecimal amount);
 
-    default void setSimulateFailure(boolean simulate) {}
+    void setSimulateFailure(boolean simulate);
 
-    default boolean isSimulateFailure() {
-        return false;
-    }
+    boolean isSimulateFailure();
 }

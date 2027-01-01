@@ -1,482 +1,260 @@
 package com.skills.ai.ticket;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.skills.ai.auth.AuthService;
+import com.skills.ai.auth.AuthService.UserProfile;
 import com.skills.ai.outbox.OutboxService;
-import com.skills.ai.persistence.queries.TicketSqlQueries;
-import com.skills.ai.util.JsonUtils;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
+import com.skills.ai.patterns.adapter.PaymentMethod;
+import com.skills.ai.promo.PromoEvaluationRequest;
+import com.skills.ai.promo.PromoEvaluationResult;
+import com.skills.ai.promo.PromoService;
+import com.skills.ai.remoteconfig.RemoteConfigService;
+import com.skills.ai.web.ApiException;
+import com.skills.ai.web.EventBroadcaster;
+import com.skills.ai.web.LiveStreams;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.listener.ChannelTopic;
-import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Sinks;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.time.LocalDate;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.stream.Collectors;
 
-import static com.skills.ai.persistence.queries.TicketSqlQueries.*;
-
-/**
- * Enterprise Service Implementation for Digital Pass Management.
- * Follows SOLID principles:
- * - Single Responsibility: Manages ticket records, distributed seat locks, and cluster-wide event pub/sub.
- * - Dependency Inversion: Depends on abstractions (TicketSignatureService, StringRedisTemplate, JdbcTemplate).
- */
-@Slf4j
 @Service
 public class TicketServiceImpl implements TicketService {
 
-    private static final Duration SEAT_LOCK_TTL = Duration.ofSeconds(600);
-    private static final String REDIS_ACTIVE_SHOWTIMES_KEY = "cinemind:active_showtimes";
+    private static final Duration HOLD_TIME = Duration.ofMinutes(10);
+    private static final String SELECT = "SELECT * FROM tickets ";
 
-    private final String nodeId = UUID.randomUUID().toString().substring(0, 8);
-    private final JdbcTemplate jdbcTemplate;
-    private final StringRedisTemplate redisTemplate;
-    private final TicketSignatureService signatureService;
-    private final ObjectMapper objectMapper;
-    private final Map<String, SeatLock> activeLocks = new ConcurrentHashMap<>();
+    private final JdbcTemplate jdbc;
+    private final SeatReservations reservations;
+    private final SeatPlan seatPlan;
+    private final ScreeningService screenings;
+    private final TicketOrderProcessor checkout;
+    private final PaymentAdapterRegistry payments;
+    private final PromoService promos;
+    private final TicketSignatureService signatures;
+    private final RemoteConfigService config;
+    private final OutboxService outbox;
+    private final EventBroadcaster<Map<String, Object>> broadcaster;
 
-    @Autowired(required = false)
-    private OutboxService outboxService;
-
-    @Autowired(required = false)
-    private AuthService authService;
-
-    private final Sinks.Many<Map<String, Object>> seatEventSink =
-            Sinks.many().multicast().onBackpressureBuffer();
-
-    public TicketServiceImpl(
-            JdbcTemplate jdbcTemplate,
-            @Autowired(required = false) StringRedisTemplate redisTemplate,
-            TicketSignatureService signatureService,
-            @Autowired(required = false) ObjectMapper objectMapper,
-            @Autowired(required = false) RedisMessageListenerContainer listenerContainer,
-            @Autowired(required = false) @Qualifier("seatEventsTopic") ChannelTopic seatEventsTopic
-    ) {
-        this.jdbcTemplate = jdbcTemplate;
-        this.redisTemplate = redisTemplate;
-        this.signatureService = signatureService;
-        this.objectMapper = (objectMapper != null) ? objectMapper : JsonUtils.getMapper();
-
-        initClusterPubSubListener(listenerContainer, seatEventsTopic);
-    }
-
-    private void initClusterPubSubListener(RedisMessageListenerContainer container, ChannelTopic topic) {
-        if (container != null && topic != null) {
-            try {
-                container.addMessageListener((message, pattern) -> {
-                    try {
-                        String body = new String(message.getBody());
-                        Map<String, Object> event = objectMapper.readValue(body, new TypeReference<>() {});
-                        String senderNode = (String) event.get("nodeId");
-                        // Deduplicate: if event was published by this pod, skip emitting again
-                        if (!nodeId.equals(senderNode)) {
-                            seatEventSink.tryEmitNext(event);
-                            log.debug("[PubSub] Received remote seat event on node {}: {}", nodeId, event.get("event"));
-                        }
-                    } catch (Exception e) {
-                        log.debug("Failed to deserialize cluster seat event: {}", e.getMessage());
-                    }
-                }, topic);
-                log.info("Subscribed node {} to distributed Redis topic: {}", nodeId, topic.getTopic());
-            } catch (Exception e) {
-                log.warn("Failed to register Redis Pub/Sub listener for seat events: {}", e.getMessage());
-            }
-        }
-    }
-
-    private void broadcastSeatEvent(Map<String, Object> rawEvent) {
-        Map<String, Object> eventWithNode = new HashMap<>(rawEvent);
-        eventWithNode.put("nodeId", nodeId);
-        seatEventSink.tryEmitNext(eventWithNode);
-
-        if (redisTemplate != null) {
-            java.util.concurrent.CompletableFuture.runAsync(() -> {
-                try {
-                    String json = objectMapper.writeValueAsString(eventWithNode);
-                    redisTemplate.convertAndSend("cinemind:topic:seats", json);
-                } catch (Exception e) {
-                    log.debug("Redis Pub/Sub broadcast skipped: {}", e.getMessage());
-                }
-            });
-        }
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    TicketServiceImpl(JdbcTemplate jdbc, SeatReservations reservations, SeatPlan seatPlan, ScreeningService screenings,
+                      TicketOrderProcessor checkout, PaymentAdapterRegistry payments, PromoService promos,
+                      TicketSignatureService signatures, RemoteConfigService config, OutboxService outbox,  LiveStreams streams,
+                      @Qualifier("seatEventsTopic") ChannelTopic topic) {
+        this.jdbc = jdbc;
+        this.reservations = reservations;
+        this.seatPlan = seatPlan;
+        this.screenings = screenings;
+        this.checkout = checkout;
+        this.payments = payments;
+        this.promos = promos;
+        this.signatures = signatures;
+        this.config = config;
+        this.outbox = outbox;
+        this.broadcaster = streams.open(topic, (Class) Map.class);
     }
 
     @Override
-    public Flux<Map<String, Object>> getSeatEvents() {
-        return seatEventSink.asFlux();
+    public Flux<Map<String, Object>> seatEvents() {
+        return broadcaster.events();
     }
 
     @Override
-    public SeatLock acquireSeatLock(String movieTitle, String showTime, List<String> seats) {
-        Instant now = Instant.now();
-        activeLocks.entrySet().removeIf(e -> e.getValue().expiresAt().isBefore(now));
-
-        String lockToken = "LOCK-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-        Instant expiresAt = now.plusSeconds(600); // 10-minute distributed lock TTL
-
-        SeatLock lock = new SeatLock(lockToken, movieTitle, showTime != null ? showTime : "7:30 PM", seats, expiresAt);
-        activeLocks.put(lockToken, lock);
-
-        if (redisTemplate != null) {
-            try {
-                String safeMovie = movieTitle != null ? movieTitle.replaceAll("\\s+", "_") : "ANY";
-                String safeShow = showTime != null ? showTime.replaceAll("\\s+", "_") : "ANY";
-                String showtimeSetKey = "cinemind:showtime:locked_seats:" + safeMovie + ":" + safeShow;
-                for (String seat : seats) {
-                    String seatKey = "cinemind:seatlock:" + safeMovie + ":" + safeShow + ":" + seat;
-                    redisTemplate.opsForValue().set(seatKey, lockToken, SEAT_LOCK_TTL);
-                    redisTemplate.opsForSet().add(showtimeSetKey, seat);
-                }
-                redisTemplate.expire(showtimeSetKey, SEAT_LOCK_TTL);
-                redisTemplate.opsForSet().add(REDIS_ACTIVE_SHOWTIMES_KEY, showtimeSetKey);
-                redisTemplate.expire(REDIS_ACTIVE_SHOWTIMES_KEY, SEAT_LOCK_TTL);
-                String tokenKey = "cinemind:lock:" + lockToken;
-                redisTemplate.opsForValue().set(tokenKey, safeMovie + "|" + safeShow + "|" + String.join(",", seats), SEAT_LOCK_TTL);
-                log.info("Acquired distributed seat lock: token={}, movie={}, seats={}", lockToken, movieTitle, seats);
-            } catch (Exception e) {
-                log.warn("Failed to write seat lock to Redis (falling back to memory): {}", e.getMessage());
-            }
-        } else {
-            log.info("Acquired local seat lock: token={}, movie={}, seats={}", lockToken, movieTitle, seats);
+    public Map<String, Object> seatMap(Screening s) {
+        Map<String, Object> tiers = new LinkedHashMap<>();
+        for (SeatPlan.Tier t : seatPlan.tiers()) {
+            tiers.put(t.id(), Map.of("name", t.name(), "shortName", t.shortName(), "price", t.basePrice(), "description", t.description(), "seats", t.seats()));
         }
-
-        broadcastSeatEvent(Map.of(
-                "event", "LOCK_ACQUIRED",
-                "movieTitle", movieTitle != null ? movieTitle : "",
-                "showTime", showTime != null ? showTime : "",
-                "seats", seats,
-                "lockToken", lockToken,
-                "timestamp", Instant.now().toString()
-        ));
-        return lock;
+        List<SeatPlan.Seat> seats = seatPlan.seats();
+        List<String> sold = reservations.sold(s);
+        List<String> held = reservations.held(s);
+        List<String> free = seats.stream().map(SeatPlan.Seat::id).filter(id -> !sold.contains(id) && !held.contains(id)).toList();
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("movieTitle", s.movieTitle());
+        map.put("showDate", s.showDate());
+        map.put("showTime", s.showTime());
+        map.put("format", s.format());
+        map.put("cinemaId", s.cinemaId());
+        map.put("totalSeats", seats.size());
+        map.put("seats", seats);
+        map.put("occupiedSeats", sold);
+        map.put("lockedSeats", held);
+        map.put("bestSeats", seatPlan.bestTogether(free, 2));
+        map.put("tierCatalog", tiers);
+        return map;
     }
 
     @Override
-    public boolean releaseSeatLock(String lockToken) {
-        SeatLock removed = activeLocks.remove(lockToken);
-        String movie = (removed != null) ? removed.movieTitle() : "";
-        String show = (removed != null) ? removed.showTime() : "";
-        List<String> releasedSeats = (removed != null) ? removed.seats() : List.of();
-
-        if (redisTemplate != null) {
-            try {
-                String tokenKey = "cinemind:lock:" + lockToken;
-                String val = redisTemplate.opsForValue().get(tokenKey);
-                if (val != null) {
-                    String[] parts = val.split("\\|");
-                    if (parts.length >= 3) {
-                        movie = parts[0];
-                        show = parts[1];
-                        releasedSeats = Arrays.asList(parts[2].split(","));
-                        String showtimeSetKey = "cinemind:showtime:locked_seats:" + movie + ":" + show;
-                        for (String seat : releasedSeats) {
-                            redisTemplate.delete("cinemind:seatlock:" + movie + ":" + show + ":" + seat);
-                            redisTemplate.opsForSet().remove(showtimeSetKey, seat);
-                        }
-                        Long remaining = redisTemplate.opsForSet().size(showtimeSetKey);
-                        if (remaining == null || remaining == 0) {
-                            redisTemplate.delete(showtimeSetKey);
-                            redisTemplate.opsForSet().remove(REDIS_ACTIVE_SHOWTIMES_KEY, showtimeSetKey);
-                        }
-                    }
-                    redisTemplate.delete(tokenKey);
-                }
-            } catch (Exception e) {
-                log.warn("Failed to release seat lock in Redis: {}", e.getMessage());
-            }
+    public Quote quote(UserProfile user, Screening screening, List<String> requested, String promoCode) {
+        List<String> seats = seatPlan.validate(requested);
+        List<SeatPlan.Line> lines = seatPlan.price(seats, screening.format());
+        BigDecimal subtotal = lines.stream().map(SeatPlan.Line::subtotal).reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (promoCode == null || promoCode.isBlank()) {
+            return new Quote(lines, subtotal, BigDecimal.ZERO.setScale(2), subtotal, List.of(), List.of());
         }
-
-        if (removed != null || !releasedSeats.isEmpty()) {
-            log.info("Released seat lock: token={}, seats={}", lockToken, releasedSeats);
-            broadcastSeatEvent(Map.of(
-                    "event", "LOCK_RELEASED",
-                    "movieTitle", movie != null ? movie : "",
-                    "showTime", show != null ? show : "",
-                    "seats", releasedSeats,
-                    "lockToken", lockToken != null ? lockToken : "",
-                    "timestamp", Instant.now().toString()
-            ));
-            return true;
-        }
-        return false;
-    }
-
-    @Override
-    public Map<String, Object> getAuditoriumSeats(String movieTitle, String showTime, String format, String auditorium, String date) {
-        Instant now = Instant.now();
-        activeLocks.entrySet().removeIf(e -> e.getValue().expiresAt().isBefore(now));
-
-        Set<String> bookedSeats = new HashSet<>();
-
-        // 1. Authoritative tickets from PostgreSQL (SSOT) matching this movie, showtime, and format
-        for (DigitalTicket t : listTickets()) {
-            if (movieTitle == null || t.movieTitle().equalsIgnoreCase(movieTitle)) {
-                boolean matchShow = showTime == null || showTime.isBlank() || (t.showTime() != null && t.showTime().equalsIgnoreCase(showTime));
-                boolean matchFormat = format == null || format.isBlank() || (t.format() != null && t.format().equalsIgnoreCase(format));
-                if (matchShow && matchFormat) {
-                    if (t.seats() != null) {
-                        bookedSeats.addAll(t.seats());
-                    }
-                }
-            }
-        }
-
-        // 2. Active distributed locks for this movie & showtime
-        String safeMovie = movieTitle != null ? movieTitle.trim().toLowerCase() : "default";
-        String safeShow = showTime != null ? showTime.trim().toLowerCase() : "7:30 pm";
-        Set<String> lockedSeats = new HashSet<>();
-        for (SeatLock lock : activeLocks.values()) {
-            if (movieTitle == null || lock.movieTitle().equalsIgnoreCase(movieTitle)) {
-                if (showTime == null || showTime.isBlank() || (lock.showTime() != null && lock.showTime().equalsIgnoreCase(showTime))) {
-                    lockedSeats.addAll(lock.seats());
-                }
-            }
-        }
-
-        if (redisTemplate != null) {
-            try {
-                String rMovie = safeMovie.replaceAll("\\s+", "_");
-                String rShow = safeShow.replaceAll("\\s+", "_");
-                String showtimeSetKey = "cinemind:showtime:locked_seats:" + rMovie + ":" + rShow;
-                Set<String> setMembers = redisTemplate.opsForSet().members(showtimeSetKey);
-                if (setMembers != null && !setMembers.isEmpty()) {
-                    lockedSeats.addAll(setMembers);
-                }
-            } catch (Exception e) {
-                log.debug("Redis lookup for locked seats skipped: {}", e.getMessage());
-            }
-        }
-
-        Map<String, Map<String, Object>> tierCatalog = Map.of(
-                "VIP_RECLINER", Map.of(
-                        "name", "VIP Heated Leather Recliner",
-                        "price", 24.50,
-                        "description", "Motorized reclining, heated seat, swivel food tray, Dolby Atmos acoustic focal center",
-                        "seats", List.of("C3", "C4", "D3", "D4")
-                ),
-                "PRIME_RESERVED", Map.of(
-                        "name", "Prime Stadium Reserved",
-                        "price", 19.50,
-                        "description", "Extra legroom, luxury plush rocker, central field of view",
-                        "seats", List.of("B3", "B4", "C2", "C5", "D2", "D5")
-                ),
-                "STANDARD", Map.of(
-                        "name", "Standard Stadium",
-                        "price", 16.00,
-                        "description", "Ergonomic high-back theater seat with cup holder",
-                        "seats", List.of("A2", "A3", "A4", "A5", "B2", "B5", "E2", "E3", "E4", "E5")
-                ),
-                "ACCESSIBLE", Map.of(
-                        "name", "Wheelchair & Companion Bay",
-                        "price", 16.00,
-                        "description", "Step-free flat entrance bay with companion adjacent seating",
-                        "seats", List.of("A1", "A6", "E1", "E6")
-                )
-        );
-
-        return Map.of(
-                "movieTitle", movieTitle != null ? movieTitle : "",
-                "showTime", showTime != null ? showTime : "",
-                "totalSeats", 30,
-                "rows", List.of("A", "B", "C", "D", "E"),
-                "cols", List.of(1, 2, 3, 4, 5, 6),
-                "occupiedSeats", new ArrayList<>(bookedSeats),
-                "lockedSeats", new ArrayList<>(lockedSeats),
-                "tierCatalog", tierCatalog
-        );
+        PromoEvaluationResult promo = promos.evaluate(new PromoEvaluationRequest(screening.format(), seats.size(),
+                subtotal.doubleValue(), promoCode, user.role().name()));
+        BigDecimal total = promo.valid() ? BigDecimal.valueOf(promo.finalTotal()).setScale(2, RoundingMode.HALF_UP) : subtotal;
+        List<String> rejected = promo.valid() ? List.of()
+                : promo.rejectedReasons().isEmpty() ? List.of("Unknown promo code") : promo.rejectedReasons();
+        return new Quote(lines, subtotal, subtotal.subtract(total), total,
+                promo.valid() ? promo.appliedPromos() : List.of(), rejected);
     }
 
     @Override
     @Transactional
-    public DigitalTicket issueTicket(String movieTitle, String showTime, String format, String auditorium, List<String> seats, double totalPaid) {
-        return issueTicket(movieTitle, showTime, format, auditorium, seats, totalPaid, Instant.now());
+    public SeatLock hold(UserProfile user, Screening screening, List<String> requested, String replaceToken) {
+        screenings.requireOnSale(screening);
+        List<String> seats = seatPlan.validate(requested);
+        List<String> previous = replaceToken == null || replaceToken.isBlank() ? List.of()
+                : reservations.releaseHold(replaceToken, user.userId());
+        String token = "LOCK-" + UUID.randomUUID();
+        Instant expiresAt = Instant.now().plus(HOLD_TIME);
+        reservations.hold(screening, seats, user.userId(), token, expiresAt);
+        List<String> dropped = previous.stream().filter(s -> !seats.contains(s)).toList();
+        if (!dropped.isEmpty()) publish("LOCK_RELEASED", screening, dropped);
+        publish("LOCK_ACQUIRED", screening, seats);
+        return new SeatLock(token, screening.movieTitle(), screening.showDate(), screening.showTime(), screening.format(),
+                screening.cinemaId(), seats, expiresAt);
     }
 
     @Override
     @Transactional
-    public DigitalTicket issueTicket(
-            String movieTitle,
-            String showTime,
-            String format,
-            String auditorium,
-            List<String> seats,
-            double totalPaid,
-            Instant issuedAt
-    ) {
-        String safeTitle = (movieTitle != null && !movieTitle.isBlank()) ? movieTitle : "MOVIE";
-        String cleanTitle = safeTitle.replaceAll("[^a-zA-Z]", "").toUpperCase();
-        String prefix = cleanTitle.substring(0, Math.min(5, cleanTitle.length()));
-        String ticketId = "TKT-" + prefix + "-" + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
+    public boolean releaseHold(UserProfile user, String token) {
+        if (token == null || token.isBlank()) return false;
+        List<Screening> held = jdbc.query("SELECT DISTINCT movie_title, show_date, show_time, format, cinema_id "
+                + "FROM seat_reservations WHERE lock_token = ? AND user_id = ?", (rs, i) -> new Screening(
+                rs.getString(1), rs.getObject(2, LocalDate.class), rs.getString(3), rs.getString(4), rs.getString(5), null),
+                token, user.userId());
+        List<String> seats = reservations.releaseHold(token, user.userId());
+        if (seats.isEmpty()) return false;
+        publish("LOCK_RELEASED", held.get(0), seats);
+        return true;
+    }
 
-        if (seats == null || seats.isEmpty()) {
-            throw new IllegalArgumentException("Seats cannot be empty for ticket issuance");
-        }
-        List<String> safeSeats = seats;
-        String rawPayload = String.format("%s:%s:%s:%s", ticketId, safeTitle, String.join(",", safeSeats), totalPaid);
-        String signature = signatureService.sign(rawPayload);
-        Instant issueTime = (issuedAt != null) ? issuedAt : Instant.now();
-        String formatVal = (format != null && !format.isBlank()) ? format : "Standard Digital";
-        String audVal = (auditorium != null && !auditorium.isBlank()) ? auditorium : "";
-        String showTimeVal = (showTime != null && !showTime.isBlank()) ? showTime : "";
+    @Override
+    @Transactional
+    public int releaseAllHolds() {
+        int released = reservations.releaseAllHolds();
+        broadcaster.publish(Map.of("event", "ALL_LOCKS_RELEASED", "seats", List.of(), "timestamp", Instant.now().toString()));
+        return released;
+    }
 
-        DigitalTicket ticket = new DigitalTicket(
-                ticketId,
-                safeTitle,
-                showTimeVal,
-                formatVal,
-                audVal,
-                safeSeats,
-                totalPaid,
-                rawPayload + ":" + signature.substring(0, Math.min(8, signature.length())),
-                signature,
-                "ISSUED",
-                issueTime,
-                null
-        );
-
-        jdbcTemplate.update(
-                INSERT_TICKET,
-                ticketId, safeTitle, showTimeVal, formatVal, audVal, String.join(",", safeSeats), totalPaid, ticket.qrPayload(), signature, "ISSUED", Timestamp.from(issueTime)
-        );
-
-        log.info("Issued digital ticket in DB: id={}, movie={}, seats={}", ticketId, safeTitle, safeSeats);
-
-        broadcastSeatEvent(Map.of(
-                "event", "TICKET_ISSUED",
-                "movieTitle", safeTitle,
-                "showTime", showTimeVal,
-                "seats", safeSeats,
-                "ticketId", ticketId,
-                "timestamp", issueTime.toString()
-        ));
-
-        if (outboxService != null) {
-            String userId = (authService != null && authService.getCurrentUser() != null)
-                    ? authService.getCurrentUser().userId()
-                    : "usr-guest-anon";
-            outboxService.enqueueEvent(
-                    "TICKET",
-                    ticketId,
-                    "TICKET_ISSUED",
-                    userId,
-                    Map.of(
-                            "ticketId", ticketId,
-                            "movieTitle", safeTitle,
-                            "seats", safeSeats,
-                            "totalPaid", totalPaid,
-                            "summary", String.format("%s (%s) • Seats %s • $%.2f", safeTitle, formatVal, String.join(", ", safeSeats), totalPaid)
-                    ),
-                    "TICKET_ISSUED:" + ticketId
-            );
-        }
+    @Override
+    public DigitalTicket purchase(UserProfile user, Screening screening, List<String> seats, String promoCode, PaymentMethod method) {
+        if (method == null || method == PaymentMethod.CASH) throw ApiException.badRequest("Pay with WALLET or CARD.");
+        screenings.requireOnSale(screening);
+        DigitalTicket ticket = checkout.process(user,
+                new TicketOrderProcessor.Order(screening, seatPlan.validate(seats), promoCode), method);
+        publish("TICKET_ISSUED", screening, ticket.seats());
         return ticket;
     }
 
     @Override
-    public Optional<DigitalTicket> getTicket(String ticketId) {
-        List<DigitalTicket> results = jdbcTemplate.query(
-                SELECT_TICKET_BY_ID,
-                this::mapRowToTicket,
-                ticketId
-        );
-        return results.isEmpty() ? Optional.empty() : Optional.of(results.get(0));
+    public DigitalTicket get(UserProfile user, String ticketId) {
+        return jdbc.query(SELECT + "WHERE ticket_id = ? AND user_id = ?", TicketServiceImpl::map, ticketId, user.userId())
+                .stream().findFirst().orElseThrow(() -> ApiException.notFound("Ticket not found."));
     }
 
     @Override
-    public List<DigitalTicket> listTickets() {
-        return jdbcTemplate.query(
-                SELECT_ALL_TICKETS,
-                this::mapRowToTicket
-        );
+    public List<DigitalTicket> listOwn(UserProfile user) {
+        return jdbc.query(SELECT + "WHERE user_id = ? AND status <> 'CANCELLED' ORDER BY issued_at DESC LIMIT 200",
+                TicketServiceImpl::map, user.userId());
     }
 
     @Override
-    @Transactional
-    public ValidationResult validateGatePass(String ticketId, String qrToken) {
-        Optional<DigitalTicket> opt = getTicket(ticketId);
-        if (opt.isEmpty()) {
-            return new ValidationResult(false, "INVALID_TICKET", "Ticket ID not found in CineMind database.", null);
-        }
-
-        DigitalTicket existing = opt.get();
-        if ("CHECKED_IN".equals(existing.status())) {
-            return new ValidationResult(false, "ALREADY_CHECKED_IN", "Gate fraud alert: ticket was already checked in at " + existing.checkedInAt(), existing);
-        }
-
-        String expectedPayload = String.format("%s:%s:%s:%s", existing.ticketId(), existing.movieTitle(), String.join(",", existing.seats()), existing.totalPaid());
-        if (!signatureService.verify(expectedPayload, existing.hmacSignature())) {
-            return new ValidationResult(false, "SIGNATURE_TAMPERED", "Cryptographic signature mismatch! Ticket is counterfeit.", existing);
-        }
-
-        jdbcTemplate.update(
-                UPDATE_TICKET_CHECKED_IN,
-                ticketId
-        );
-
-        DigitalTicket checkedIn = new DigitalTicket(
-                existing.ticketId(),
-                existing.movieTitle(),
-                existing.showTime(),
-                existing.format(),
-                existing.auditorium(),
-                existing.seats(),
-                existing.totalPaid(),
-                existing.qrPayload(),
-                existing.hmacSignature(),
-                "CHECKED_IN",
-                existing.issuedAt(),
-                Instant.now()
-        );
-
-        log.info("Ticket successfully checked in at auditorium gate in DB: id={}", ticketId);
-        return new ValidationResult(true, "ACCESS_GRANTED", "Welcome to " + checkedIn.auditorium() + "! Enjoy " + checkedIn.movieTitle() + ".", checkedIn);
+    public List<DigitalTicket> listAll() {
+        return jdbc.query(SELECT + "WHERE status <> 'CANCELLED' ORDER BY issued_at DESC LIMIT 500", TicketServiceImpl::map);
     }
 
     @Override
     @Transactional
-    public boolean deleteTicket(String ticketId) {
-        int rows = jdbcTemplate.update(DELETE_TICKET_BY_ID, ticketId);
-        if (rows > 0) {
-            log.info("Cancelled/refunded ticket in DB: id={}", ticketId);
-            return true;
+    public Cancellation cancel(UserProfile user, String ticketId) {
+        DigitalTicket ticket = jdbc.query(SELECT + "WHERE ticket_id = ? AND user_id = ? FOR UPDATE", TicketServiceImpl::map,
+                ticketId, user.userId()).stream().findFirst().orElseThrow(() -> ApiException.notFound("Ticket not found."));
+        if (!"ISSUED".equals(ticket.status())) {
+            throw ApiException.conflict("CHECKED_IN".equals(ticket.status())
+                    ? "This ticket has already been used." : "This ticket is already cancelled.");
         }
-        return false;
+        int window = (int) config.getDouble("circuit.cancellation_window_hours", 2);
+        if (screenings.startsWithin(ticket.showDate(), ticket.showTime(), window)) {
+            throw ApiException.conflict("Tickets can be cancelled until " + window + " hours before the showing.");
+        }
+        jdbc.update("UPDATE tickets SET status = 'CANCELLED', cancelled_at = now() WHERE ticket_id = ?", ticketId);
+        reservations.releaseTicket(ticketId);
+        PaymentMethod method = PaymentMethod.valueOf(ticket.paymentMethod());
+        if (ticket.totalPaid().signum() > 0) {
+            String paymentRef = jdbc.queryForObject("SELECT payment_ref FROM tickets WHERE ticket_id = ?", String.class, ticketId);
+            payments.get(method).refund(user.userId(), paymentRef, ticket.totalPaid(), "Cancelled ticket " + ticketId);
+        }
+        outbox.enqueueEvent("TICKET", ticketId, "TICKET_CANCELLED", user.userId(),
+                Map.of("ticketId", ticketId, "refundedAmount", ticket.totalPaid(),
+                        "summary", ticket.movieTitle() + " cancelled • $" + ticket.totalPaid() + " refunded"),
+                "TICKET_CANCELLED:" + ticketId);
+        publish("TICKET_CANCELLED", screeningOf(ticket), ticket.seats());
+        return new Cancellation(true, ticket.totalPaid(), method.name(), "Reservation cancelled. $" + ticket.totalPaid()
+                + (method == PaymentMethod.WALLET ? " is back in your CineCash wallet." : " was refunded to your card."));
     }
 
-    private DigitalTicket mapRowToTicket(ResultSet rs, int rowNum) throws SQLException {
-        String seatsCsv = rs.getString("seats_csv");
-        List<String> seats = (seatsCsv != null && !seatsCsv.isBlank())
-                ? Arrays.asList(seatsCsv.split(","))
-                : List.of();
-        Timestamp ts = rs.getTimestamp("issued_at");
-        Instant issuedAt = (ts != null) ? ts.toInstant() : Instant.now();
+    @Override
+    @Transactional
+    public ValidationResult admit(String ticketId, String qrToken) {
+        DigitalTicket ticket = jdbc.query(SELECT + "WHERE ticket_id = ? FOR UPDATE", TicketServiceImpl::map, ticketId)
+                .stream().findFirst().orElse(null);
+        if (ticket == null) return new ValidationResult(false, "INVALID_TICKET", "This ticket does not exist.", null);
+        String prefix = ticketId + ".";
+        boolean genuine = ticket.showDate() != null && qrToken != null && qrToken.startsWith(prefix)
+                && signatures.verify(TicketOrderProcessor.signedContent(ticketId, screeningOf(ticket), ticket.seats()),
+                qrToken.substring(prefix.length()));
+        if (!genuine) return new ValidationResult(false, "SIGNATURE_TAMPERED", "The QR code is not genuine.", null);
+        if ("CHECKED_IN".equals(ticket.status())) {
+            return new ValidationResult(false, "ALREADY_CHECKED_IN", "Already used at " + ticket.checkedInAt() + ".", ticket);
+        }
+        if ("CANCELLED".equals(ticket.status())) {
+            return new ValidationResult(false, "CANCELLED", "This ticket was cancelled and refunded.", ticket);
+        }
+        jdbc.update("UPDATE tickets SET status = 'CHECKED_IN', checked_in_at = now() WHERE ticket_id = ?", ticketId);
+        DigitalTicket admitted = jdbc.query(SELECT + "WHERE ticket_id = ?", TicketServiceImpl::map, ticketId).get(0);
+        return new ValidationResult(true, "ACCESS_GRANTED", "Welcome! " + ticket.movieTitle() + ", " + ticket.showDate() + " "
+                + ticket.showTime() + ", seats " + String.join(", ", ticket.seats()) + ".", admitted);
+    }
 
-        return new DigitalTicket(
-                rs.getString("ticket_id"),
-                rs.getString("movie_title"),
-                rs.getString("show_time"),
-                rs.getString("format"),
-                rs.getString("auditorium"),
-                seats,
-                rs.getDouble("total_paid"),
-                rs.getString("qr_payload"),
-                rs.getString("signature"),
-                rs.getString("status"),
-                issuedAt,
-                null
-        );
+    private void publish(String event, Screening s, List<String> seats) {
+        broadcaster.publish(Map.of("event", event, "movieTitle", s.movieTitle(), "showDate", s.showDate().toString(),
+                "showTime", s.showTime(), "format", s.format(), "cinemaId", s.cinemaId(), "seats", seats,
+                "timestamp", Instant.now().toString()));
+    }
+
+    private static Screening screeningOf(DigitalTicket t) {
+        return new Screening(t.movieTitle(), t.showDate(), t.showTime(), t.format(), t.cinemaId(), t.auditorium());
+    }
+
+    private static DigitalTicket map(ResultSet rs, int row) throws SQLException {
+        String seats = rs.getString("seats_csv");
+        Timestamp issued = rs.getTimestamp("issued_at");
+        Timestamp checkedIn = rs.getTimestamp("checked_in_at");
+        return new DigitalTicket(rs.getString("ticket_id"), rs.getString("user_id"), rs.getString("movie_title"),
+                rs.getObject("show_date", LocalDate.class), rs.getString("show_time"), rs.getString("format"),
+                rs.getString("cinema_id"), rs.getString("auditorium"),
+                seats == null || seats.isBlank() ? List.of()
+                        : java.util.Arrays.stream(seats.split(",")).map(String::trim).collect(Collectors.toList()),
+                rs.getBigDecimal("total_paid"), rs.getString("payment_method"), rs.getString("qr_payload"),
+                rs.getString("status"), issued == null ? null : issued.toInstant(),
+                checkedIn == null ? null : checkedIn.toInstant());
     }
 }

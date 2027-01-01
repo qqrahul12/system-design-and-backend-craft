@@ -1,4 +1,4 @@
-import { apiClient } from './apiClient';
+import { apiClient, idempotencyHeader } from './apiClient';
 
 export interface SplitUser {
   id: string;
@@ -23,10 +23,9 @@ export interface UserShare {
   userId: string;
   userName: string;
   shareAmount: number;
-  paid: boolean;
-  isPaid?: boolean;
+  isPaid: boolean;
   paymentMethod?: string;
-  settledAt?: string;
+  paidAt?: string | null;
 }
 
 export interface SplitExpense {
@@ -61,21 +60,23 @@ export const splitService = {
 
   getExpenses: (): Promise<SplitExpense[]> => apiClient.get<SplitExpense[]>('/api/v1/split/expenses'),
 
-  getBalances: (userId?: string): Promise<SplitBalanceSummary> =>
-    apiClient.get<SplitBalanceSummary>(userId ? `/api/v1/split/balances?userId=${encodeURIComponent(userId)}` : '/api/v1/split/balances'),
+  /** The caller's own position. */
+  getBalances: (): Promise<SplitBalanceSummary> =>
+    apiClient.get<SplitBalanceSummary>('/api/v1/split/balances'),
 
+  /** The caller is always the payer. */
   createSplit: (payload: {
     name: string;
     totalAmount: number;
-    paidByUserId: string;
     memberUserIds: string[];
     referenceType?: string;
     referenceId?: string;
   }): Promise<SplitExpense> => apiClient.post<SplitExpense>('/api/v1/split/create', payload),
 
-  settleShare: (payload: {
-    expenseId: string;
-    debtorUserId: string;
-    paymentMethod: string;
-  }): Promise<UserShare> => apiClient.post<UserShare>('/api/v1/split/settle', payload),
+  /** Settles the caller's own share and credits the host. */
+  settleShare: (
+    payload: { expenseId: string; paymentMethod: 'WALLET' | 'CARD' },
+    idempotencyKey: string
+  ): Promise<unknown> =>
+    apiClient.post<unknown>('/api/v1/split/settle', payload, { headers: idempotencyHeader(idempotencyKey) }),
 };

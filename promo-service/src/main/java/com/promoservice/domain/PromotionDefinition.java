@@ -33,4 +33,17 @@ public interface PromotionDefinition {
     Instant getEndTime();
 
     boolean isActive();
+
+    /** Redemptions allowed in total; null means unlimited. */
+    Integer getMaxRedemptions();
+
+    /** Redemptions allowed per user or account; null means unlimited. */
+    Integer getMaxRedemptionsPerActor();
+
+    /** Switched on and inside its window. The start is inclusive, the end exclusive; either may be open. */
+    default boolean isEffectiveAt(Instant now) {
+        return isActive()
+                && (getStartTime() == null || !now.isBefore(getStartTime()))
+                && (getEndTime() == null || now.isBefore(getEndTime()));
+    }
 }

@@ -1,24 +1,6 @@
-const { Client } = require('pg');
-const fs = require('fs');
-const path = require('path');
+const { openDatabase } = require('./lib/db.cjs');
 
-const envFile = fs.readFileSync(path.join(__dirname, '../.env'), 'utf-8');
-const env = {};
-for (const line of envFile.split('\n')) {
-  if (line.trim() && !line.startsWith('#') && line.includes('=')) {
-    const idx = line.indexOf('=');
-    env[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-  }
-}
-
-const client = new Client({
-  host: 'cinemind-low-grain.bulrush.cloud.layerbase.dev',
-  port: 5432,
-  database: 'cinemind',
-  user: env.SPRING_DATASOURCE_USERNAME,
-  password: env.SPRING_DATASOURCE_PASSWORD,
-  ssl: { rejectUnauthorized: false }
-});
+const client = openDatabase();
 
 async function runMigration() {
   await client.connect();

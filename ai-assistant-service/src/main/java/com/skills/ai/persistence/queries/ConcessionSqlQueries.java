@@ -8,9 +8,6 @@ public final class ConcessionSqlQueries {
 
     private ConcessionSqlQueries() {}
 
-    public static final String COUNT_ITEMS =
-            "SELECT COUNT(*) FROM concession_items";
-
     public static final String SELECT_ALL_ITEMS =
             "SELECT id, name, category, price, calories, icon, dietary_tags_csv, genre_pairings_csv, description, in_stock " +
             "FROM concession_items ORDER BY category, price";
@@ -33,18 +30,8 @@ public final class ConcessionSqlQueries {
     public static final String DELETE_ITEM =
             "DELETE FROM concession_items WHERE id = ?";
 
-    public static final String INSERT_ORDER =
-            "INSERT INTO concession_orders (order_id, items_json, delivery_seat, total_amount, status, estimated_minutes, created_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?)";
-
-    public static final String SELECT_ORDER_BY_ID =
-            "SELECT order_id, items_json, delivery_seat, total_amount, status, estimated_minutes, created_at " +
-            "FROM concession_orders WHERE order_id = ?";
-
     public static final String UPDATE_ORDER_STATUS =
             "UPDATE concession_orders SET status = ?, estimated_minutes = ? WHERE order_id = ?";
 
-    public static final String SELECT_ALL_ORDERS =
-            "SELECT order_id, items_json, delivery_seat, total_amount, status, estimated_minutes, created_at " +
-            "FROM concession_orders ORDER BY created_at DESC";
+    public static final String SELECT_ORDER = "SELECT * FROM concession_orders ";
 }

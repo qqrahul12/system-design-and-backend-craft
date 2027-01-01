@@ -30,10 +30,10 @@ import java.time.Duration;
 @EnableCaching
 public class RedisConfig {
 
-    @Value("${spring.data.redis.ssl.enabled:true}")
+    @Value("${spring.data.redis.ssl.enabled:false}")
     private boolean sslEnabled;
 
-    @Value("${spring.data.redis.host:cinecache-numb-cross.bulrush.cloud.layerbase.dev}")
+    @Value("${spring.data.redis.host}")
     private String redisHost;
 
     @Bean
@@ -89,6 +89,11 @@ public class RedisConfig {
     @Bean
     public org.springframework.data.redis.listener.ChannelTopic seatEventsTopic() {
         return new org.springframework.data.redis.listener.ChannelTopic("cinemind:topic:seats");
+    }
+
+    @Bean
+    public org.springframework.data.redis.listener.ChannelTopic notificationEventsTopic() {
+        return new org.springframework.data.redis.listener.ChannelTopic("cinemind:topic:notifications");
     }
 
     @Bean

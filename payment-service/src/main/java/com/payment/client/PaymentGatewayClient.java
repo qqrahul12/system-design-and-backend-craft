@@ -2,15 +2,10 @@ package com.payment.client;
 
 import com.payment.dto.PaymentResponse;
 
+import java.math.BigDecimal;
+
+/** Adapter to one payment provider. */
 public interface PaymentGatewayClient {
 
-    /**
-     * Executes payment transaction against external gateway adapter.
-     */
-    PaymentResponse processPayment(String bookingId, double amount);
-
-    /**
-     * Returns payment provider name (e.g. STRIPE, RAZORPAY, PAYTM).
-     */
-    String getProviderName();
+    PaymentResponse processPayment(String bookingId, BigDecimal amount);
 }

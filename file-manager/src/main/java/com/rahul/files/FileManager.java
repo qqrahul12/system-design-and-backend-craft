@@ -9,7 +9,7 @@ public class FileManager {
             File[] files = folder.listFiles();
             if (files != null) {
                 for(File file : files) {
-                    System.out.println( file.isFile() ? "File - " : "Directory - " + file.getName());
+                    System.out.println((file.isFile() ? "File - " : "Directory - ") + file.getName());
                 }
             } else {
                 System.out.println("Folder is empty");

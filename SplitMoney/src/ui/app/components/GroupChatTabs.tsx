@@ -24,9 +24,9 @@ export const GroupChatTabs = ({ expenseList } : GroupChatTabsProps) : React.JSX.
                     <List>
                         {expenseList && expenseList.length > 0 ? (
                             expenseList.map((expense, idx) => (
-                                <ListItem key={idx}>
+                                <ListItem key={expense.expenseId}>
                                     <ListItemText
-                                        primary={expense.title || `Expense #${idx + 1}`}
+                                        primary={expense.name || `Expense #${idx + 1}`}
                                         secondary={`Amount: ${expense.amount ?? ''} | By: ${expense.paidBy ?? ''}`}
                                     />
                                 </ListItem>

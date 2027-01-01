@@ -2,7 +2,7 @@ package com.promoservice.engine;
 
 import com.promoservice.engine.concurrency.ReservationManager;
 import com.promoservice.engine.concurrency.impl.InMemoryLockingReservationManager;
-import com.promoservice.engine.concurrency.impl.RedisLuaReservationManager;
+import com.promoservice.engine.concurrency.impl.SynchronizedReservationManager;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -54,10 +54,10 @@ class ConcurrencyStressTest {
     }
 
     @Test
-    @DisplayName("Chunk 5: Approach 2 - Lock-Free Atomic Counter Stress Test (1,000 Concurrent Threads -> EXACTLY 100 Claims)")
-    void testAtomicLuaConcurrency() throws InterruptedException {
-        ReservationManager reservationManager = new RedisLuaReservationManager();
-        runMultiThreadedStressTest(reservationManager, "FLASH_LUA_100");
+    @DisplayName("Chunk 5: Approach 2 - synchronized Stress Test (1,000 Concurrent Threads -> EXACTLY 100 Claims)")
+    void testSynchronizedConcurrency() throws InterruptedException {
+        ReservationManager reservationManager = new SynchronizedReservationManager();
+        runMultiThreadedStressTest(reservationManager, "FLASH_SYNCHRONIZED_100");
     }
 
     private void runMultiThreadedStressTest(ReservationManager manager, String promoId) throws InterruptedException {

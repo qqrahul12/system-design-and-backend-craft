@@ -1,10 +1,12 @@
 package com.payment.dto;
 
+import java.math.BigDecimal;
+
 public record PaymentResponse(
-        boolean success,
+        PaymentStatus status,
         String transactionId,
         String bookingId,
-        double amount,
-        String statusMessage,
-        String providerName
+        BigDecimal amount,
+        String message,
+        String provider
 ) {}

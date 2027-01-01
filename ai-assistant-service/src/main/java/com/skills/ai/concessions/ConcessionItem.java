@@ -1,5 +1,6 @@
 package com.skills.ai.concessions;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -9,7 +10,7 @@ public record ConcessionItem(
         String id,
         String name,
         String category, // POPCORN, BEVERAGES, SNACKS, GOURMET, HOT_FOOD
-        double price,
+        BigDecimal price,
         int calories,
         String icon,
         List<String> dietary, // Vegan, Gluten-Free, Halal, Dairy-Free, Vegetarian
@@ -21,7 +22,7 @@ public record ConcessionItem(
             String id,
             String name,
             String category,
-            double price,
+            BigDecimal price,
             int calories,
             String icon,
             List<String> dietary,

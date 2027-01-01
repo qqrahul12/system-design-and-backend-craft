@@ -12,10 +12,10 @@ public class BinaryTreeNode {
     }
 
     public BinaryTreeNode(int val) {
-        new BinaryTreeNode(val, null, null);
+        this(val, null, null);
     }
 
     public BinaryTreeNode() {
-        new BinaryTreeNode(0, null, null);
+        this(0, null, null);
     }
 }

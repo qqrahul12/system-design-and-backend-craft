@@ -1,39 +1,33 @@
 package com.skills.ai.persistence.queries;
 
-/**
- * Static immutable SQL queries for Squad Bill-Splitting & Multi-Gateway Share Settlement.
- * Isolates persistence syntax away from domain business logic (SRP).
- */
+/** SQL for shared bills. */
 public final class SplitMoneySqlQueries {
 
     private SplitMoneySqlQueries() {}
 
-    public static final String COUNT_USERS =
-            "SELECT COUNT(*) FROM split_users";
+    private static final String USER = "SELECT id, first_name, last_name, email, phone, avatar_url FROM split_users ";
+
+    public static final String SELECT_ALL_USERS = USER + "ORDER BY first_name, last_name LIMIT 500";
+
+    public static final String SELECT_USER_BY_ID = USER + "WHERE id = ?";
+
+    /** Prefers an entry with the account's own id over one that only shares its email. */
+    public static final String SELECT_USER_FOR_ACCOUNT =
+            USER + "WHERE id = ? OR LOWER(email) = LOWER(?) ORDER BY (id = ?) DESC LIMIT 1";
 
     public static final String INSERT_USER_IF_NOT_EXISTS =
-            "INSERT INTO split_users (id, first_name, last_name, email, phone, avatar_url) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING";
+            "INSERT INTO split_users (id, first_name, last_name, email, phone, avatar_url) VALUES (?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT (id) DO NOTHING";
 
-    public static final String SELECT_ALL_USERS =
-            "SELECT id, first_name, last_name, email, phone, avatar_url FROM split_users";
-
-    public static final String SELECT_USER_BY_ID =
-            "SELECT id, first_name, last_name, email, phone, avatar_url FROM split_users WHERE id = ?";
-
-    public static final String INSERT_GROUP_IF_NOT_EXISTS =
-            "INSERT INTO split_groups (id, name, description, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING";
+    public static final String SELECT_GROUPS_OF_USER =
+            "SELECT g.id, g.name, g.description, g.created_at FROM split_groups g " +
+            "JOIN split_group_members m ON m.group_id = g.id WHERE m.user_id = ? ORDER BY g.created_at DESC";
 
     public static final String INSERT_GROUP =
             "INSERT INTO split_groups (id, name, description, created_at) VALUES (?, ?, ?, ?)";
 
     public static final String INSERT_GROUP_MEMBER_IF_NOT_EXISTS =
             "INSERT INTO split_group_members (group_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING";
-
-    public static final String SELECT_ALL_GROUPS =
-            "SELECT id, name, description, created_at FROM split_groups";
-
-    public static final String SELECT_GROUP_BY_ID =
-            "SELECT id, name, description, created_at FROM split_groups WHERE id = ?";
 
     public static final String SELECT_GROUP_MEMBERS =
             "SELECT u.id, u.first_name, u.last_name, u.email, u.phone, u.avatar_url FROM split_users u " +
@@ -52,19 +46,17 @@ public final class SplitMoneySqlQueries {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """;
 
-    public static final String SELECT_ALL_EXPENSES =
-            "SELECT id, group_id, name, total_amount, paid_by_user_id, paid_by_user_name, expense_type, reference_type, reference_id, created_at " +
-            "FROM split_expenses ORDER BY created_at DESC";
+    private static final String IS_PARTICIPANT =
+            "(e.paid_by_user_id = ? OR EXISTS (SELECT 1 FROM split_shares m WHERE m.expense_id = e.id AND m.user_id = ?)) ";
 
-    public static final String SELECT_EXPENSE_BY_ID =
-            "SELECT id, group_id, name, total_amount, paid_by_user_id, paid_by_user_name, expense_type, reference_type, reference_id, created_at " +
-            "FROM split_expenses WHERE id = ?";
+    public static final String SELECT_EXPENSES_OF_USER =
+            "SELECT e.* FROM split_expenses e WHERE " + IS_PARTICIPANT + "ORDER BY e.created_at DESC";
 
-    public static final String SELECT_SHARES_BY_EXPENSE_ID =
-            "SELECT user_id, user_name, share_amount, is_paid, payment_method, paid_at FROM split_shares WHERE expense_id = ?";
+    public static final String SELECT_SHARES_OF_USERS_EXPENSES =
+            "SELECT s.* FROM split_shares s JOIN split_expenses e ON e.id = s.expense_id WHERE " + IS_PARTICIPANT;
 
-    public static final String SELECT_ALL_SHARES =
-            "SELECT expense_id, user_id, user_name, share_amount, is_paid, payment_method, paid_at FROM split_shares";
+    public static final String SELECT_SHARE_FOR_UPDATE =
+            "SELECT * FROM split_shares WHERE expense_id = ? AND user_id = ? FOR UPDATE";
 
     public static final String UPDATE_SHARE_SETTLED =
             "UPDATE split_shares SET is_paid = TRUE, payment_method = ?, paid_at = ? WHERE expense_id = ? AND user_id = ?";

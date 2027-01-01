@@ -1,76 +1,44 @@
 package com.skills.ai.concessions;
 
+import com.skills.ai.auth.AuthService.UserProfile;
+import com.skills.ai.patterns.adapter.PaymentMethod;
 import reactor.core.publisher.Flux;
 
-import java.time.Instant;
+import java.math.BigDecimal;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 
-/**
- * Interface contract for CineMind Gourmet Concessions, dietary validation,
- * sensory genre pairings, and food & beverage order lifecycle.
- * Adheres to Dependency Inversion (DIP) and Interface Segregation (ISP).
- */
 public interface ConcessionsService {
 
-    /**
-     * Real-time reactive stream of concession preparation & delivery events.
-     */
-    Flux<ConcessionOrder> getOrderEvents();
+    /** What a customer may choose: an item and how many. Names and prices come from the menu. */
+    record CartLine(String id, int quantity) {}
 
-    /**
-     * Lists current culinary menu offerings.
-     */
+    enum Discount { NONE, STAFF_20, VIP_COMP }
+
+    record Quote(BigDecimal subtotal, BigDecimal discount, BigDecimal tax, BigDecimal total) {}
+
+    Flux<ConcessionOrder> orderEvents();
+
     List<ConcessionItem> getMenu();
 
-    /**
-     * Finds a menu item by identifier.
-     */
-    Optional<ConcessionItem> getItem(String id);
-
-    /**
-     * AI-curated combo recommendations based on movie genre and party size.
-     */
     List<ConcessionCombo> recommendCombos(String movieGenre, int partySize);
 
-    /**
-     * Places a concessions order for in-auditorium seat delivery or counter pickup.
-     */
-    ConcessionOrder placeOrder(List<Map<String, Object>> items, String deliverySeat, double total);
+    Quote quote(List<CartLine> cart, Discount discount);
 
-    /**
-     * Places a concessions order with explicit creation timestamp.
-     */
-    ConcessionOrder placeOrder(List<Map<String, Object>> items, String deliverySeat, double total, Instant createdAt);
+    /** Charges and sends the order to the kitchen in one transaction. */
+    ConcessionOrder placeOrder(UserProfile buyer, List<CartLine> cart, String deliverySeat, Discount discount, PaymentMethod method);
 
-    /**
-     * Advances concession kitchen status (PREPARING -> PLATED -> DELIVERED).
-     */
-    Optional<ConcessionOrder> updateOrderStatus(String orderId, String newStatus);
+    ConcessionOrder updateOrderStatus(String orderId, String newStatus);
 
-    /**
-     * Lists all recent concessions orders ordered chronologically.
-     */
-    List<ConcessionOrder> listOrders();
+    List<ConcessionOrder> listOwn(UserProfile user);
 
-    /**
-     * Creates or updates a concession item in PostgreSQL.
-     */
+    List<ConcessionOrder> listAll();
+
     ConcessionItem saveItem(ConcessionItem item);
 
-    /**
-     * Batch creates or updates concession items via administrative API.
-     */
     List<ConcessionItem> saveItems(List<ConcessionItem> items);
 
-    /**
-     * Toggles stock availability (in stock vs sold out).
-     */
     Optional<ConcessionItem> toggleStock(String itemId, boolean inStock);
 
-    /**
-     * Removes an item from the menu catalog.
-     */
     boolean deleteItem(String itemId);
 }

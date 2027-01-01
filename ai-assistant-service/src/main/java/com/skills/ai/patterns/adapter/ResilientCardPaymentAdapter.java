@@ -2,84 +2,46 @@ package com.skills.ai.patterns.adapter;
 
 import com.payment.client.PaymentGatewayClient;
 import com.payment.dto.PaymentResponse;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Qualifier;
+import com.skills.ai.web.ApiException;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
-/**
- * Adapter Pattern Concrete Implementation:
- * Adapts PaymentGatewayClient abstraction with Resilience4j circuit breaker protection (DIP + LSP).
- */
-@Slf4j
+import java.math.BigDecimal;
+
+/** Card payments through the gateway client, which is a simulator: no real card is charged. */
 @Component
+@RequiredArgsConstructor
 public class ResilientCardPaymentAdapter implements PaymentGatewayAdapter {
 
-    private final PaymentGatewayClient paymentClient;
+    private final PaymentGatewayClient gateway;
 
-    public ResilientCardPaymentAdapter(@Qualifier("stripePaymentGatewayClient") PaymentGatewayClient paymentClient) {
-        this.paymentClient = paymentClient;
+    @Override
+    public PaymentMethod method() {
+        return PaymentMethod.CARD;
     }
 
     @Override
-    public PaymentResult processPayment(String orderReference, double amount, String description) {
-        log.info("[ResilientCardPaymentAdapter] Executing card capture via PaymentGatewayClient: amount=${}, orderRef={}", amount, orderReference);
-        try {
-            PaymentResponse response = paymentClient.processPayment(orderReference, amount);
-            if (response.success()) {
-                return PaymentResult.success(
-                        response.transactionId(),
-                        response.providerName(),
-                        amount,
-                        0.0,
-                        response.statusMessage()
-                );
-            } else {
-                // Circuit breaker fallback executed by Resilience4j
-                log.warn("[ResilientCardPaymentAdapter] Stripe Circuit Breaker fallback activated: {}", response.statusMessage());
-                return PaymentResult.failure(
-                        response.providerName(),
-                        amount,
-                        "Circuit Breaker Protected: " + response.statusMessage()
-                );
-            }
-        } catch (Exception e) {
-            log.error("[ResilientCardPaymentAdapter] Stripe payment failure: {}", e.getMessage());
-            return PaymentResult.failure(getProviderName(), amount, "Card payment error: " + e.getMessage());
-        }
+    public String charge(String userId, String orderReference, BigDecimal amount, String description) {
+        PaymentResponse response = gateway.processPayment(orderReference, amount);
+        if (!response.success()) throw ApiException.paymentDeclined("The card payment did not go through. You were not charged.");
+        return response.transactionId();
     }
 
     @Override
-    public PaymentResult refundPayment(String transactionId, double amount, String reason) {
-        log.info("[ResilientCardPaymentAdapter] Stripe refund initiated for txn {}: ${} ({})", transactionId, amount, reason);
-        return PaymentResult.success(
-                "REF-" + java.util.UUID.randomUUID().toString().substring(0, 8).toUpperCase(),
-                getProviderName(),
-                amount,
-                0.0,
-                "Stripe card payment refund processed"
-        );
+    public void refund(String userId, String paymentReference, BigDecimal amount, String reason) {
+        gateway.refundPayment(paymentReference, amount);
     }
 
     @Override
-    public String getProviderName() {
-        return "STRIPE_CARD";
+    public boolean external() {
+        return true;
     }
 
-    @Override
-    public boolean supports(String paymentMethod) {
-        if (paymentMethod == null) return false;
-        String m = paymentMethod.toUpperCase();
-        return m.contains("CARD") || m.contains("STRIPE") || m.contains("CREDIT");
-    }
-
-    private boolean simulateFailure = false;
-
-    public void setSimulateFailure(boolean simulateFailure) {
-        this.simulateFailure = simulateFailure;
-        paymentClient.setSimulateFailure(simulateFailure);
+    public void setSimulateFailure(boolean simulate) {
+        gateway.setSimulateFailure(simulate);
     }
 
     public boolean isSimulateFailure() {
-        return simulateFailure;
+        return gateway.isSimulateFailure();
     }
 }

@@ -1,22 +1,10 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { Upload, Search, Database, FileText, Cpu, MessageSquare, CheckCircle, Clock, Sparkles, BookOpen, FileUp } from 'lucide-react'
-import { ragService, authService, type UserPersona, Permissions, rbacPolicyEngine } from '@/services'
+import { ragService, type RagResponse, Permissions, rbacPolicyEngine } from '@/services'
+import { useAuth } from '@/hooks/useAuth'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
-
-interface Citation {
-  source: string
-  snippet: string
-  relevanceScore: number
-}
-
-interface RagResponse {
-  answer: string
-  citations: Citation[]
-  totalIndexedChunks: number
-  processingTimeMs: number
-}
 
 const SAMPLE_DOCS = [
   {
@@ -45,17 +33,7 @@ export default function DocumentsPage() {
   const [queryError, setQueryError] = useState<string | null>(null)
 
   // Auth RBAC State
-  const [currentUser, setCurrentUser] = useState<UserPersona | null>(null)
-  const [isLoadingAuth, setIsLoadingAuth] = useState(true)
-
-  useEffect(() => {
-    authService.getCurrentUser()
-      .then((u) => {
-        setCurrentUser(u)
-        setIsLoadingAuth(false)
-      })
-      .catch(() => setIsLoadingAuth(false))
-  }, [])
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
 
   const handleIngest = async (e?: React.FormEvent, customTitle?: string, customContent?: string) => {
     if (e) e.preventDefault()
@@ -107,7 +85,7 @@ export default function DocumentsPage() {
 
     try {
       const data = await ragService.query({ question: query.trim(), topK: 3 })
-      setRagResult(data as any)
+      setRagResult(data)
     } catch (err: unknown) {
       setQueryError(err instanceof Error ? err.message : 'Query failed')
     } finally {
@@ -223,8 +201,9 @@ export default function DocumentsPage() {
 
           <form onSubmit={(e) => handleIngest(e)} className="space-y-3">
             <div>
-              <label className="block text-xs font-medium text-[#888] mb-1">Document Title</label>
+              <label htmlFor="doc-document-title" className="block text-xs font-medium text-[#888] mb-1">Document Title</label>
               <input
+                id="doc-document-title"
                 type="text"
                 placeholder="e.g. CineMind Refund Policy"
                 value={docTitle}
@@ -235,8 +214,9 @@ export default function DocumentsPage() {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-[#888] mb-1">Raw Content Body</label>
+              <label htmlFor="doc-raw-content-body" className="block text-xs font-medium text-[#888] mb-1">Raw Content Body</label>
               <textarea
+                id="doc-raw-content-body"
                 rows={5}
                 placeholder="Paste knowledge text, terms, or policies here..."
                 value={docContent}
@@ -278,6 +258,7 @@ export default function DocumentsPage() {
           <form onSubmit={handleQuery} className="flex gap-2">
             <input
               type="text"
+              aria-label="Question"
               placeholder="e.g. What is the refund policy or VIP lounge benefits?"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -335,7 +316,7 @@ export default function DocumentsPage() {
                           </span>
                         </div>
                         <p className="text-[#888] italic line-clamp-3">
-                          "{c.snippet}"
+                          &ldquo;{c.snippet}&rdquo;
                         </p>
                       </div>
                     ))}

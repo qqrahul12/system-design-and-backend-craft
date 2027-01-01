@@ -9,7 +9,12 @@ public class BinarySearchTree {
 
     public BinaryTreeNode insert(int val, BinaryTreeNode root) {
         if(root == null) {
-            root = new BinaryTreeNode(val);
+            return new BinaryTreeNode(val);
+        }
+        if(val < root.val) {
+            root.left = insert(val, root.left);
+        } else {
+            root.right = insert(val, root.right);
         }
         return root;
     }

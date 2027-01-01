@@ -1,134 +1,66 @@
 #!/usr/bin/env bash
-set -eo pipefail
+# Every check that must pass before a push. CI runs the same checks. Needs Docker, Java 21, Maven and Node 20+.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+cd "$ROOT"
+API=ai-assistant-service/src/main/java/com/skills/ai
+LOGS="$(mktemp -d)"
+export PATH="$PATH:$ROOT/node_bin"
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
-cd "$ROOT_DIR"
+fail() { echo "❌ $1"; exit 1; }
+# Fails when the pattern is found: forbid "<message>" <grep arguments>
+forbid() {
+  local message="$1" hits; shift
+  hits="$(grep -rnE "$@" || true)"
+  [ -z "$hits" ] || { echo "$hits"; fail "$message"; }
+  echo "✅ No violation: $message"
+}
 
-echo "=========================================================="
-echo "🛡️  CineMind Comprehensive Pre-Push Review & Quality Gates"
-echo "=========================================================="
+echo "Source rules"
+bash .agents/skills/code-review/scripts/scan-secrets.sh "$ROOT"
+forbid "instanceof in strategies or adapters" "instanceof +[A-Z]" "$API/patterns/strategy" "$API/patterns/adapter"
+forbid "raw network calls in UI pages (use src/services)" "\b(fetch|new EventSource|new WebSocket)\(" ai-assistant-ui/src/app
+forbid "schema changes in Java (add a Flyway migration)" "(CREATE|DROP|ALTER) +(TABLE|INDEX)" "$API" --exclude=SqlInjectionSecurityFilter.java
+forbid "seat numbers in code (use the seats table)" "['\"][A-Z][0-9]{1,2}(, *[A-Z][0-9]{1,2})*['\"]" "$API" ai-assistant-ui/src --include=*.java --include=*.ts --include=*.tsx --exclude-dir=__tests__
+forbid "seed data in Java" "void +seedInitial" "$API"
+forbid "identity taken from a request header" "X-Role|X-User" "$API" ai-assistant-ui/src --exclude-dir=__tests__
+forbid "money stored as double" "double +(price|amount|total|balance|totalPaid|totalAmount)\b" "$API/ticket" "$API/wallet" "$API/concessions" "$API/split"
 
-# -----------------------------------------------------------------------------
-# Gate 1: Zero Secrets Scan in Staged / Modified Code
-# -----------------------------------------------------------------------------
-echo "🔍 Gate 1: Scanning for exposed credentials in git diff & staged files..."
-EXPOSED_SECRETS=$(git diff HEAD -- . ':!.agents/skills/code-review/scripts/verify-all.sh' | grep -E "yLju7dMec7K3Cy0oZXwgethm|0rOjq9CfN2B0yA2XpHywWi48|password\s*=\s*['\"][^'\"]+['\"]" || true)
-
-if [ -n "$EXPOSED_SECRETS" ]; then
-    echo "❌ [FAIL] Potential credentials detected in git diff! Aborting commit."
-    exit 1
+# Released migrations are history: databases that already ran them will refuse to start if they change.
+BASE="$(git rev-parse -q --verify origin/master || true)"
+if [ -n "$BASE" ]; then
+  changed="$(git diff --name-only --diff-filter=MDR "$BASE" -- 'ai-assistant-service/src/main/resources/db/migration' || true)"
+  [ -z "$changed" ] || fail "a released migration was changed: $changed"
 fi
-echo "✅ [PASS] Zero secrets detected in git diff."
 
-# -----------------------------------------------------------------------------
-# Gate 2: SOLID Principles & Architecture Standards
-# -----------------------------------------------------------------------------
-echo "🔍 Gate 2: Verifying SOLID Principles (LSP & SRP)..."
-
-# 2A: Liskov Substitution (LSP) - No instanceof in Strategies/Adapters
-FORBIDDEN_INSTANCEOF=$(grep -rnE "\binstanceof\s+[A-Z]" ai-assistant-service/src/main/java/com/skills/ai/patterns/strategy ai-assistant-service/src/main/java/com/skills/ai/patterns/adapter || true)
-if [ -n "$FORBIDDEN_INSTANCEOF" ]; then
-    echo "❌ [FAIL] LSP Violation: Found forbidden 'instanceof' downcasts in patterns:"
-    echo "$FORBIDDEN_INSTANCEOF"
-    exit 1
+# Testcontainers does not read the Docker CLI's context (Colima, Rancher Desktop).
+if [ -z "${DOCKER_HOST:-}" ]; then
+  socket="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+  if [ -n "$socket" ] && [ "$socket" != "unix:///var/run/docker.sock" ]; then
+    export DOCKER_HOST="$socket" TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
+  fi
 fi
-echo "✅ [PASS] Gate 2A (LSP): Zero instanceof downcasts in Strategy/Adapter engines."
+docker info >/dev/null 2>&1 || fail "Docker is not running"
+[ -d ai-assistant-ui/node_modules ] || fail "run: cd ai-assistant-ui && pnpm install"
 
-# 2B: Single Responsibility & Service Facade (SRP) - Zero raw inline fetch in React UI pages
-RAW_FETCH_CALLS=$(grep -rnE "\bfetch\(" ai-assistant-ui/src/app || true)
-if [ -n "$RAW_FETCH_CALLS" ]; then
-    echo "❌ [FAIL] SRP / Service Facade Violation: Found raw inline fetch(...) in UI app pages:"
-    echo "$RAW_FETCH_CALLS"
-    echo "Must use typed domain services from ai-assistant-ui/src/services/ instead."
-    exit 1
-fi
-echo "✅ [PASS] Gate 2B (SRP): Zero raw fetch() calls in UI pages (all network calls use typed services)."
+echo "Tests (in parallel)"
+pids=() names=()
+start() { local name="$1"; shift; ("$@") >"$LOGS/$name.log" 2>&1 & pids+=($!); names+=("$name"); }
+service() { cd ai-assistant-service && mvn -B test && mvn -B -q package -DskipTests && cd .. && E2E_SKIP_BUILD=1 scripts/run-e2e.sh; }
+modules() { mvn -B -T1C -pl '!ai-assistant-service' test; }
+ui() { cd ai-assistant-ui && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vitest run && ./node_modules/.bin/eslint --quiet --ext .ts,.tsx src; }
+start "ai-assistant-service-and-end-to-end" service
+start "other-java-modules" modules
+start "ai-assistant-ui" ui
+start "database-scripts" node --test scripts/lib/db.test.cjs
 
-# -----------------------------------------------------------------------------
-# Gate 3: Concurrency, Single Source of Truth & Zero Dual-Writes
-# -----------------------------------------------------------------------------
-echo "🔍 Gate 3: Verifying Concurrency & Single Source of Truth (SSOT)..."
-# Verify no dual-write anti-patterns (e.g. saveMovieToDatabase followed directly by movieStore.put)
-DUAL_WRITE_VIOLATIONS=$(grep -rnE "saveMovieToDatabase\([^)]+\);\s+movieStore\.put" ai-assistant-service/src/main/java/ || true)
-if [ -n "$DUAL_WRITE_VIOLATIONS" ]; then
-    echo "❌ [FAIL] Dual-Write Hazard Detected in backend services:"
-    echo "$DUAL_WRITE_VIOLATIONS"
-    exit 1
-fi
-echo "✅ [PASS] Single Source of Truth verified (Zero dual-write hazards)."
-
-# -----------------------------------------------------------------------------
-# Gate 4: Zero Hardcoded Data & Parameterized SQL Queries
-# -----------------------------------------------------------------------------
-echo "🔍 Gate 4: Verifying Zero Hardcoded Data Policy..."
-
-# 4A: Check for forbidden static seed methods in Java services
-FORBIDDEN_SEED_METHODS=$(grep -rnE "(private|public|protected)\s+void\s+seedInitial" ai-assistant-service/src/main/java/ || true)
-if [ -n "$FORBIDDEN_SEED_METHODS" ]; then
-    echo "❌ [FAIL] Hardcoded Data Violation: Found forbidden 'seedInitial' methods in backend services:"
-    echo "$FORBIDDEN_SEED_METHODS"
-    echo "All data must be ingested dynamically via documented REST API endpoints or DB migrations."
-    exit 1
-fi
-echo "✅ [PASS] Gate 4A: Zero hardcoded seedInitial methods in Java services."
-
-# 4B: Check for hardcoded literal identifiers in SQL WHERE clauses (must use ? or :params)
-FORBIDDEN_SQL_LITERALS=$(grep -rnE "WHERE\s+[a-zA-Z0-9_.]+\s*=\s*'[A-Za-z0-9_-]+'" ai-assistant-service/src/main/java/com/skills/ai/ || true)
-if [ -n "$FORBIDDEN_SQL_LITERALS" ]; then
-    echo "❌ [FAIL] Hardcoded SQL Query Value Violation: Found literal string match in SQL WHERE clause:"
-    echo "$FORBIDDEN_SQL_LITERALS"
-    echo "All SQL queries must be parameterized using '?' or named parameters."
-    exit 1
-fi
-echo "✅ [PASS] Gate 4B: All SQL queries parameterized (zero hardcoded literal values in WHERE clauses)."
-
-# 4C: Check for forbidden hardcoded persona names in frontend source code
-FORBIDDEN_UI_PERSONAS=$(grep -rnE "(Elena Rostova|Marcus Kane|Alex Vance|Sarah Jenkins|Jordan Lee)" ai-assistant-ui/src/ || true)
-if [ -n "$FORBIDDEN_UI_PERSONAS" ]; then
-    echo "❌ [FAIL] Hardcoded Persona Name Violation: Found hardcoded persona names in frontend UI:"
-    echo "$FORBIDDEN_UI_PERSONAS"
-    echo "All personas must be fetched dynamically from PostgreSQL via authService.getPersonas()."
-    exit 1
-fi
-echo "✅ [PASS] Gate 4C: Zero hardcoded persona names in frontend UI (all loaded dynamically from DB)."
-
-# 4D: Check for inline DDL in Java application code (CREATE TABLE, DROP TABLE, ALTER TABLE)
-FORBIDDEN_JAVA_DDL=$(grep -rnE "(CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE|CREATE\s+INDEX)" ai-assistant-service/src/main/java/com/skills/ai/ | grep -v "SqlInjectionSecurityFilter" || true)
-if [ -n "$FORBIDDEN_JAVA_DDL" ]; then
-    echo "❌ [FAIL] Inline Java DDL Violation: Found DDL statements inside Java source code:"
-    echo "$FORBIDDEN_JAVA_DDL"
-    echo "All database schemas must be managed via schema.sql or migration scripts, never inside Java service methods."
-    exit 1
-fi
-echo "✅ [PASS] Gate 4D: Zero inline DDL in Java code (all schemas managed via schema.sql)."
-
-# -----------------------------------------------------------------------------
-# Gate 5: Backend Spring Boot Maven Compilation
-# -----------------------------------------------------------------------------
-echo "🔍 Gate 5: Verifying Spring Boot backend compilation (mvn test-compile)..."
-(cd ai-assistant-service && mvn test-compile -q)
-echo "✅ [PASS] Backend compiled successfully (0 errors)."
-
-# -----------------------------------------------------------------------------
-# Gate 6: Frontend Next.js TypeScript Type-Safety
-# -----------------------------------------------------------------------------
-echo "🔍 Gate 6: Verifying Next.js TypeScript type-check (tsc --noEmit)..."
-export PATH="$ROOT_DIR/node_bin:$PATH"
-(cd ai-assistant-ui && ./node_modules/.bin/tsc --noEmit)
-echo "✅ [PASS] Frontend TypeScript type-safety verified (0 errors)."
-
-# -----------------------------------------------------------------------------
-# Gate 7: Automated End-to-End Regression Test Suite (59/59 Tests)
-# -----------------------------------------------------------------------------
-echo "🔍 Gate 7: Running full-stack automated regression test suite (including RBAC Security Gates)..."
-"$ROOT_DIR/node_bin/node" "$ROOT_DIR/test-suite.mjs"
-echo "✅ [PASS] All automated regression tests passed (59/59, 100%)."
-
-# -----------------------------------------------------------------------------
-# Gate 8: Dual Branch Synchronization Notice
-# -----------------------------------------------------------------------------
-echo "=========================================================="
-echo "🎉 ALL 7 PRE-PUSH QUALITY GATES PASSED! READY TO COMMIT & PUSH."
-echo "📌 Mandatory Step: Always push to both branches together:"
-echo "   git push origin master && git push origin master:main"
-echo "=========================================================="
+failed=0
+for i in "${!pids[@]}"; do
+  if wait "${pids[$i]}"; then echo "✅ ${names[$i]}"; else
+    failed=1
+    echo "❌ ${names[$i]} (full log: $LOGS/${names[$i]}.log)"
+    grep -E "ERROR|FAIL|❌|✖|error" "$LOGS/${names[$i]}.log" | head -25 || true
+  fi
+done
+[ "$failed" = 0 ] || exit 1
+echo "🎉 All checks passed."

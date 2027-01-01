@@ -33,6 +33,7 @@ export function NotificationBell({ isAuthenticated }: NotificationBellProps) {
         type="button"
         onClick={() => setIsOpen((v) => !v)}
         aria-label="Notifications"
+        aria-expanded={isOpen}
         className="relative p-2 rounded-full bg-[#161616] hover:bg-[#222] border border-[#282828] text-zinc-300 hover:text-white transition"
       >
         <Bell className="h-4 w-4" />

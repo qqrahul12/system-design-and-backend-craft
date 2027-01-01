@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import Link from 'next/link'
 import {
   Wallet,
@@ -29,94 +29,28 @@ import {
   Building,
   Check,
 } from 'lucide-react'
-import { walletService, formatCurrency, getCurrencySymbol } from '@/services/walletService'
-import { authService, UserPersona } from '@/services/authService'
-import { Permissions, rbacPolicyEngine } from '@/services/rbacRegistry'
-import { apiClient } from '@/services/apiClient'
-import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import {
+  adminService,
+  ApiError,
+  formatCurrency,
+  getCurrencySymbol,
+  getErrorMessage,
+  isCreditTransaction,
+  notifyAuthChanged,
+  Permissions,
+  rbacPolicyEngine,
+  walletService,
+  type CircuitBreakerStatus,
+  type WalletSummary,
+  type WalletTransaction,
+} from '@/services'
+import { AlertBanner, Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import { Modal } from '@/components/ui/Modal'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 import { TOP_UP_PRESETS, TRANSACTION_FILTERS } from '@/config'
+import { useAuth } from '@/hooks/useAuth'
+import { useCheckoutKey } from '@/hooks/useCheckoutKey'
 import { useRemoteConfig } from '@/hooks/useRemoteConfig'
-
-const API_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
-    : 'http://localhost:8080'
-
-interface WalletTransaction {
-  txnId: string
-  type: string
-  amount: number
-  balanceAfter: number
-  description: string
-  timestamp: string
-}
-
-interface WalletSummary {
-  walletId: string
-  currency: string
-  balance: number
-  transactionCount: number
-  recentTransactions: WalletTransaction[]
-}
-
-interface CircuitBreakerStatus {
-  state: string
-  provider: string
-  simulateFailure: boolean
-}
-
-interface RegisterStatus {
-  registerId: string
-  name: string
-  operator: string
-  openingCash: number
-  cashSales: number
-  cardSales: number
-  walletSales: number
-  totalSales: number
-  currentCashDrawer: number
-  status: 'BALANCED' | 'PENDING_COUNT' | 'VARIANCE'
-}
-
-const CIRCUIT_REGISTERS: RegisterStatus[] = [
-  {
-    registerId: 'REG-01',
-    name: 'Main Box Office Terminal 1',
-    operator: 'Shift Manager (Box Office)',
-    openingCash: 250.0,
-    cashSales: 412.5,
-    cardSales: 1340.0,
-    walletSales: 495.0,
-    totalSales: 2247.5,
-    currentCashDrawer: 662.5,
-    status: 'BALANCED',
-  },
-  {
-    registerId: 'REG-02',
-    name: 'Concessions Fast Counter 2',
-    operator: 'Auditorium Usher Staff',
-    openingCash: 300.0,
-    cashSales: 540.0,
-    cardSales: 1120.0,
-    walletSales: 310.0,
-    totalSales: 1970.0,
-    currentCashDrawer: 840.0,
-    status: 'BALANCED',
-  },
-  {
-    registerId: 'REG-03',
-    name: 'VIP Mezzanine Lounge Bar',
-    operator: 'Lead Bartender',
-    openingCash: 200.0,
-    cashSales: 185.0,
-    cardSales: 960.0,
-    walletSales: 420.0,
-    totalSales: 1565.0,
-    currentCashDrawer: 385.0,
-    status: 'BALANCED',
-  },
-]
 
 export default function WalletPage() {
   const { get: getRemoteConfig } = useRemoteConfig()
@@ -124,10 +58,10 @@ export default function WalletPage() {
 
   const [wallet, setWallet] = useState<WalletSummary | null>(null)
   const [isLoading, setIsLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [isTopUpLoading, setIsTopUpLoading] = useState(false)
   const [topUpAmount, setTopUpAmount] = useState<number>(50)
   const [customAmount, setCustomAmount] = useState<string>('')
-  const [paymentMethod, setPaymentMethod] = useState<'STRIPE_CARD' | 'APPLE_PAY' | 'ACH'>('STRIPE_CARD')
   const [filterType, setFilterType] = useState<string>('ALL')
   const [showCardNumber, setShowCardNumber] = useState(false)
   const [circuitBreaker, setCircuitBreaker] = useState<CircuitBreakerStatus | null>(null)
@@ -135,78 +69,45 @@ export default function WalletPage() {
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const [copiedCard, setCopiedCard] = useState(false)
 
-  // Auth RBAC State
-  const [currentUser, setCurrentUser] = useState<UserPersona | null>(null)
-  const [isLoadingAuth, setIsLoadingAuth] = useState(true)
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
+  const userEmail = currentUser?.email
+  const isManager = rbacPolicyEngine.hasPermission(currentUser, Permissions.MANAGE_THEATRE)
+  const canSeeCircuitBreaker = rbacPolicyEngine.hasPermission(currentUser, Permissions.ADMIN_ACCESS)
 
-  // Cinema Manager Reconciliation & Comp Vault State
+  // Cinema Manager Comp State
   const [managerViewMode, setManagerViewMode] = useState<'REGISTER_VAULT' | 'PERSONAL_WALLET'>('REGISTER_VAULT')
-  const [personas, setPersonas] = useState<any[]>([])
-  const [compRecipient, setCompRecipient] = useState<string>('Guest Patron')
-  const [compReason, setCompReason] = useState<string>('Service Recovery: Projection Glitch ($25)')
+  const [compRecipient, setCompRecipient] = useState<string>('')
+  const [compReason, setCompReason] = useState<string>('Service Recovery: Projection Sync Glitch')
   const [compAmount, setCompAmount] = useState<number>(25)
   const [isCompLoading, setIsCompLoading] = useState<boolean>(false)
-  const [reconciledRegisters, setReconciledRegisters] = useState<Record<string, boolean>>({
-    'REG-01': true,
-    'REG-02': true,
-    'REG-03': true,
-  })
 
-  useEffect(() => {
-    authService.getCurrentUser()
-      .then((u) => {
-        setCurrentUser(u)
-        setIsLoadingAuth(false)
-        if (u && rbacPolicyEngine.hasPermission(u, Permissions.MANAGE_THEATRE)) {
-          setManagerViewMode('REGISTER_VAULT')
-        } else {
-          setManagerViewMode('PERSONAL_WALLET')
-        }
-      })
-      .catch(() => setIsLoadingAuth(false))
+  const finalTopUp = customAmount ? parseFloat(customAmount) || 0 : topUpAmount
+  const recipientEmail = compRecipient.trim().toLowerCase()
+  const topUpKey = useCheckoutKey(`topup:${userEmail}:${finalTopUp}`)
+  const compKey = useCheckoutKey(`comp:${recipientEmail}:${compAmount}:${compReason}`)
 
-    authService.getPersonas()
-      .then((p) => {
-        if (p && Array.isArray(p)) setPersonas(p)
-      })
-      .catch(() => {})
-  }, [])
-
-  const isManager = Boolean(
-    currentUser && rbacPolicyEngine.hasPermission(currentUser, Permissions.MANAGE_THEATRE)
-  )
-
-  const handleIssueCustomerComp = async () => {
-    if (!compAmount || compAmount <= 0) {
-      showNotification('Please enter a valid compensation credit amount.', 'warning', 'Invalid Amount')
+  const handleIssueCustomerComp = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!recipientEmail || compAmount <= 0) {
+      showNotification('Enter the customer email and an amount greater than 0.', 'warning', 'Check the Comp')
       return
     }
 
     setIsCompLoading(true)
     try {
-      await walletService.topUp(
-        compAmount,
-        `Customer Goodwill Comp: ${compRecipient} (${compReason})`
-      )
-      showNotification(
-        `Authorized +$${compAmount.toFixed(2)} Customer Comp Credit for ${compRecipient}!`,
-        'success',
-        'Goodwill Vault Dispatched'
-      )
-      await fetchWallet()
-    } catch {
-      showNotification('Failed to authorize comp credit. Please verify permissions.', 'error', 'Comp Dispatch Failed')
+      await walletService.comp({ recipientEmail, amount: compAmount, reason: compReason }, compKey.getKey())
+      compKey.renew()
+      showNotification(`Credited ${formatCurrency(compAmount)} to ${recipientEmail}.`, 'success', 'Comp Issued')
+      setCompRecipient('')
+    } catch (err) {
+      const message =
+        err instanceof ApiError && err.status === 404
+          ? `No customer is registered with ${recipientEmail}.`
+          : getErrorMessage(err, 'The comp could not be issued.')
+      showNotification(message, 'error', 'Comp Failed')
     } finally {
       setIsCompLoading(false)
     }
-  }
-
-  const handleReconcileRegister = (regId: string) => {
-    setReconciledRegisters((prev) => ({
-      ...prev,
-      [regId]: !prev[regId],
-    }))
-    showNotification(`Register ${regId} drawer count verified and reconciled with circuit vault.`, 'success', 'Drawer Reconciled')
   }
 
   const showNotification = (
@@ -221,67 +122,54 @@ export default function WalletPage() {
     })
   }
 
-  const fetchWallet = async () => {
+  const fetchWallet = useCallback(async () => {
     setIsLoading(true)
     try {
-      const data: any = await walletService.getWalletSummary().catch(() => null)
-      if (data) {
-        setWallet(data)
-      }
-      const cbData: any = await apiClient.get('/api/v1/admin/circuit-breaker').catch(() => null)
-      if (cbData) {
-        setCircuitBreaker(cbData)
-      }
+      setWallet(await walletService.getWalletSummary())
+      setLoadError(null)
     } catch (err) {
-      console.warn('Failed to load wallet data:', err)
+      // Keep the last known balance
+      setLoadError(getErrorMessage(err, 'The wallet could not be loaded'))
     } finally {
       setIsLoading(false)
     }
-  }
-
-  useEffect(() => {
-    fetchWallet()
   }, [])
 
+  useEffect(() => {
+    setWallet(null)
+    if (userEmail) fetchWallet()
+  }, [userEmail, fetchWallet])
+
+  useEffect(() => {
+    setCircuitBreaker(null)
+    if (!canSeeCircuitBreaker) return
+    adminService.getCircuitBreakerStatus().then(setCircuitBreaker).catch(() => {})
+  }, [canSeeCircuitBreaker])
+
   const handleTopUp = async () => {
-    const finalAmt = customAmount ? parseFloat(customAmount) : topUpAmount
-    if (!finalAmt || isNaN(finalAmt) || finalAmt <= 0) {
+    if (finalTopUp <= 0) {
       showNotification('Please enter a valid top-up amount greater than 0.', 'warning', 'Invalid Amount')
       return
     }
 
     setIsTopUpLoading(true)
     try {
-      await walletService.topUp(
-        finalAmt,
-        paymentMethod === 'STRIPE_CARD' ? 'Stripe Gateway' : paymentMethod
-      )
-      showNotification(`Successfully credited +$${finalAmt.toFixed(2)} CineCash via ${paymentMethod}!`, 'success', 'Top-Up Successful')
+      await walletService.topUp(finalTopUp, topUpKey.getKey())
+      topUpKey.renew()
+      showNotification(`Added ${formatCurrency(finalTopUp, wallet?.currency)} CineCash.`, 'success', 'Top-Up Successful')
       setCustomAmount('')
+      notifyAuthChanged()
       await fetchWallet()
-    } catch {
-      showNotification('Top-up failed. Circuit breaker may be open or payment gateway unreachable.', 'error', 'Payment Failed')
+    } catch (err) {
+      showNotification(getErrorMessage(err, 'Top-up failed. You can safely try again.'), 'error', 'Payment Failed')
     } finally {
       setIsTopUpLoading(false)
     }
   }
 
-  const handleCurrencyChange = async (newCurrency: string) => {
-    try {
-      const updated = await walletService.setCurrency(newCurrency)
-      setWallet(updated)
-      showNotification(`Wallet currency switched to ${newCurrency} (${getCurrencySymbol(newCurrency)})`, 'success', 'Currency Switched')
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new Event('cinemind-auth-changed'))
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to switch currency'
-      showNotification(msg, 'error', 'Currency Update Failed')
-    }
-  }
-
   const copyCardNumber = () => {
-    const textToCopy = wallet?.walletId || 'CINEMIND-WALLET'
+    if (!wallet) return
+    const textToCopy = wallet.walletId
     navigator.clipboard.writeText(textToCopy)
     setCopiedCard(true)
     setTimeout(() => setCopiedCard(false), 2500)
@@ -290,7 +178,7 @@ export default function WalletPage() {
 
   const filteredTransactions = (wallet?.recentTransactions ?? []).filter((tx) => {
     if (filterType === 'ALL') return true
-    if (filterType === 'TOP_UP') return tx.type.includes('TOP_UP') || tx.type.includes('GRANT')
+    if (filterType === 'TOP_UP') return isCreditTransaction(tx.type)
     if (filterType === 'TICKET') return tx.type.includes('TICKET')
     if (filterType === 'CONCESSIONS') return tx.type.includes('CONCESSIONS')
     if (filterType === 'SPLIT') return tx.description.toLowerCase().includes('split') || tx.type.includes('SPLIT')
@@ -299,7 +187,6 @@ export default function WalletPage() {
 
   const isAuthorized = Boolean(
     currentUser &&
-    currentUser.isAuthenticated &&
     rbacPolicyEngine.canAccessRoute(currentUser, '/wallet')
   )
 
@@ -319,6 +206,8 @@ export default function WalletPage() {
       {/* Toast Notification */}
       {toast && <Toast {...toast} onClose={() => setToast(null)} />}
 
+      {loadError && <AlertBanner type="error" title="Wallet" message={loadError} />}
+
       {/* Cinema Manager Mode Switcher Pill */}
       {isManager && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-purple-950/20 border border-purple-500/30 p-2.5 rounded-2xl">
@@ -326,7 +215,7 @@ export default function WalletPage() {
             <div className="h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
             <span className="text-xs font-semibold text-purple-200">
               {managerViewMode === 'REGISTER_VAULT'
-                ? 'Circuit Register Reconciliation & Customer Comp Vault'
+                ? 'Customer Comps'
                 : 'Manager Personal CineCash Stored Balance'}
             </span>
             <span className="text-[10px] font-mono text-purple-300 bg-purple-900/50 px-2 py-0.5 rounded border border-purple-500/40">
@@ -344,7 +233,7 @@ export default function WalletPage() {
               }`}
             >
               <Receipt className="h-3.5 w-3.5" />
-              <span>Register Vault & Comps</span>
+              <span>Customer Comps</span>
             </button>
 
             <button
@@ -372,214 +261,59 @@ export default function WalletPage() {
               </div>
               <div>
                 <h1 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight flex items-center gap-2">
-                  <span>Cash Register Reconciliation & Customer Comp Vault</span>
-                  <span className="rounded-full bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-0.5 text-[10px] font-bold text-emerald-400 uppercase tracking-wider">
-                    All Drawers Balanced
-                  </span>
+                  <span>Customer Comp Desk</span>
                 </h1>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Circuit Box Office cash balancing, terminal drawer close-outs, and customer goodwill compensation credits.
+                  Goodwill credits paid into a customer&apos;s CineCash wallet.
                 </p>
               </div>
             </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                onClick={fetchWallet}
-                disabled={isLoading}
-                className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-300 hover:bg-zinc-800 transition active:scale-95 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 text-zinc-400 ${isLoading ? 'animate-spin' : ''}`} />
-                <span>Re-Audit Circuit Vault</span>
-              </button>
-            </div>
           </div>
 
-          {/* 4 Metric Summary Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="p-4 rounded-2xl bg-zinc-900/80 border border-zinc-800 space-y-1">
-              <span className="text-[10px] uppercase font-bold text-zinc-500 tracking-wider">
-                Total Circuit Receipts Today
-              </span>
-              <div className="font-mono text-2xl font-extrabold text-white">
-                $5,782.50
-              </div>
-              <p className="text-[10px] text-emerald-400 font-medium">+14.2% vs weekday target</p>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-zinc-900/80 border border-zinc-800 space-y-1">
-              <span className="text-[10px] uppercase font-bold text-zinc-500 tracking-wider">
-                Physical Cash in Drawers
-              </span>
-              <div className="font-mono text-2xl font-extrabold text-amber-300">
-                $1,887.50
-              </div>
-              <p className="text-[10px] text-zinc-400">3 Terminals counted & verified</p>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-zinc-900/80 border border-zinc-800 space-y-1">
-              <span className="text-[10px] uppercase font-bold text-zinc-500 tracking-wider">
-                Digital & Card Ingest
-              </span>
-              <div className="font-mono text-2xl font-extrabold text-purple-300">
-                $3,895.00
-              </div>
-              <p className="text-[10px] text-zinc-400">Direct stripe & wallet settlement</p>
-            </div>
-
-            <div className="p-4 rounded-2xl bg-zinc-900/80 border border-zinc-800 space-y-1">
-              <span className="text-[10px] uppercase font-bold text-zinc-500 tracking-wider">
-                Goodwill Comp Vault Balance
-              </span>
-              <div className="font-mono text-2xl font-extrabold text-emerald-400">
-                ${(wallet?.balance ?? 175.0).toFixed(2)}
-              </div>
-              <p className="text-[10px] text-zinc-400">Manager discretionary reserve</p>
-            </div>
-          </div>
-
-          {/* 2-Column Section: Circuit Registers (7 Cols) + Customer Comp Vault (5 Cols) */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Left 7 Columns: Circuit Cash Registers Reconciliation Table */}
-            <div className="lg:col-span-7 space-y-4">
-              <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4 shadow-xl">
-                <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
-                  <div>
-                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                      <Receipt className="h-4 w-4 text-purple-400" />
-                      Circuit Register Drawers & Shift Balancing
-                    </h3>
-                    <p className="text-[11px] text-zinc-400 mt-0.5">
-                      Verify expected cash drawer balances against live box office & concession tenders
-                    </p>
-                  </div>
-                  <span className="text-[10px] font-mono font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                    $0.00 Variance
-                  </span>
-                </div>
-
-                <div className="space-y-3">
-                  {CIRCUIT_REGISTERS.map((reg) => {
-                    const isReconciled = Boolean(reconciledRegisters[reg.registerId])
-                    return (
-                      <div
-                        key={reg.registerId}
-                        className="p-3.5 rounded-xl bg-zinc-900/90 border border-zinc-800 hover:border-zinc-700 transition space-y-2.5 text-xs"
-                      >
-                        <div className="flex items-start justify-between">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono font-bold text-purple-300 bg-purple-500/10 px-1.5 py-0.5 rounded border border-purple-500/30 text-[10px]">
-                                {reg.registerId}
-                              </span>
-                              <h4 className="font-bold text-white">{reg.name}</h4>
-                            </div>
-                            <p className="text-[11px] text-zinc-400 mt-0.5">
-                              Operator: <strong className="text-zinc-300">{reg.operator}</strong>
-                            </p>
-                          </div>
-                          <span
-                            className={`px-2 py-0.5 rounded font-mono font-bold text-[10px] border ${
-                              isReconciled
-                                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                                : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
-                            }`}
-                          >
-                            {isReconciled ? '✓ RECONCILED' : 'COUNT PENDING'}
-                          </span>
-                        </div>
-
-                        {/* Breakdown Grid */}
-                        <div className="grid grid-cols-4 gap-2 p-2 rounded-lg bg-zinc-950/80 font-mono text-[10px]">
-                          <div>
-                            <span className="text-zinc-500 block">Opening:</span>
-                            <span className="text-zinc-300">${reg.openingCash.toFixed(2)}</span>
-                          </div>
-                          <div>
-                            <span className="text-zinc-500 block">Cash Ingest:</span>
-                            <span className="text-amber-400">${reg.cashSales.toFixed(2)}</span>
-                          </div>
-                          <div>
-                            <span className="text-zinc-500 block">Digital Ingest:</span>
-                            <span className="text-purple-300">${(reg.cardSales + reg.walletSales).toFixed(2)}</span>
-                          </div>
-                          <div>
-                            <span className="text-zinc-500 block">Expected Drawer:</span>
-                            <span className="text-emerald-400 font-bold">${reg.currentCashDrawer.toFixed(2)}</span>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center justify-between pt-1">
-                          <span className="text-[10px] text-zinc-500">
-                            Variance: <strong className="text-emerald-400 font-mono">$0.00</strong> (Count exact)
-                          </span>
-                          <button
-                            onClick={() => handleReconcileRegister(reg.registerId)}
-                            className={`px-3 py-1 rounded-lg text-[11px] font-semibold transition ${
-                              isReconciled
-                                ? 'bg-zinc-800 text-zinc-300 hover:text-white border border-zinc-700'
-                                : 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/30 font-bold'
-                            }`}
-                          >
-                            {isReconciled ? 'Lock Reconciled Drawer' : 'Reconcile Drawer Count'}
-                          </button>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
+            {/* Registers: the backend keeps no drawer counts yet */}
+            <div className="lg:col-span-7">
+              <div className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-950 p-12 text-center text-xs text-zinc-500 space-y-3">
+                <Receipt className="mx-auto h-8 w-8 text-zinc-600" />
+                <p className="font-semibold text-zinc-400">No register data</p>
+                <p>Cash drawer counts are not recorded in CineMind, so there is nothing to reconcile here.</p>
               </div>
             </div>
 
-            {/* Right 5 Columns: Customer Comp & Loyalty Vault */}
+            {/* Customer comp */}
             <div className="lg:col-span-5 space-y-4">
-              <div className="rounded-2xl border border-purple-500/30 bg-zinc-950 p-5 space-y-4 shadow-xl">
+              <form onSubmit={handleIssueCustomerComp} className="rounded-2xl border border-purple-500/30 bg-zinc-950 p-5 space-y-4 shadow-xl">
                 <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
                   <div>
                     <h3 className="text-sm font-bold text-white flex items-center gap-2">
                       <Sparkles className="h-4 w-4 text-amber-400" />
-                      Customer Comp & Goodwill Vault
+                      Issue a Comp
                     </h3>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
-                      Issue instantaneous goodwill credits or hospitality comps for customer service recovery
+                      The credit goes straight into the customer&apos;s wallet
                     </p>
                   </div>
                 </div>
 
-                {/* Recipient Patron Selector */}
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-zinc-300 block">
-                    Recipient Customer / Patron:
+                  <label htmlFor="comp-recipient" className="text-xs font-semibold text-zinc-300 block">
+                    Customer Email:
                   </label>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(personas.length > 0
-                      ? personas.map((p) => p.fullName || p.name || p.email)
-                      : ['Patron Guest A', 'Patron Guest B', 'Patron Guest C']
-                    ).map((pName) => {
-                      const isSelected = compRecipient === pName
-                      return (
-                        <button
-                          key={pName}
-                          type="button"
-                          onClick={() => setCompRecipient(pName)}
-                          className={`text-xs px-2.5 py-1 rounded-lg border transition ${
-                            isSelected
-                              ? 'bg-purple-600 text-white border-purple-500 font-bold'
-                              : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-white'
-                          }`}
-                        >
-                          {pName}
-                        </button>
-                      )
-                    })}
-                  </div>
+                  <input
+                    id="comp-recipient"
+                    type="email"
+                    required
+                    autoComplete="off"
+                    value={compRecipient}
+                    onChange={(e) => setCompRecipient(e.target.value)}
+                    placeholder="customer@example.com"
+                    className="w-full px-3 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-white text-sm focus:outline-none focus:border-purple-500"
+                  />
                 </div>
 
                 {/* Service Recovery Reason Presets */}
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-zinc-300 block">
-                    Compensation Justification:
-                  </label>
+                  <p className="text-xs font-semibold text-zinc-300">Compensation Justification:</p>
                   <div className="space-y-1.5 text-xs">
                     {[
                       { reason: 'Service Recovery: Projection Sync Glitch', defaultAmt: 25 },
@@ -609,12 +343,13 @@ export default function WalletPage() {
 
                 {/* Custom Amount */}
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-zinc-300 block">
+                  <label htmlFor="wallet-comp-credit-amount" className="text-xs font-semibold text-zinc-300 block">
                     Comp Credit Amount:
                   </label>
                   <div className="relative">
                     <span className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 font-bold">$</span>
                     <input
+                      id="wallet-comp-credit-amount"
                       type="number"
                       min="5"
                       max="250"
@@ -627,15 +362,15 @@ export default function WalletPage() {
 
                 {/* Dispatch Comp Button */}
                 <button
-                  onClick={handleIssueCustomerComp}
+                  type="submit"
                   disabled={isCompLoading || compAmount <= 0}
                   className="w-full py-3 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 hover:from-amber-400 hover:to-rose-500 text-black font-extrabold text-xs shadow-lg shadow-amber-500/20 transition active:scale-95 disabled:opacity-50"
                 >
                   {isCompLoading
                     ? 'Transmitting Goodwill Credit...'
-                    : `⚡ Authorize +$${compAmount.toFixed(2)} Comp to ${compRecipient}`}
+                    : `⚡ Authorize +$${compAmount.toFixed(2)} Comp`}
                 </button>
-              </div>
+              </form>
             </div>
           </div>
         </div>
@@ -719,7 +454,7 @@ export default function WalletPage() {
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-amber-400" />
                 <span className="text-xs font-mono font-bold tracking-widest uppercase text-amber-300">
-                  CineMind Gold VIP
+                  {currentUser?.membershipTier || 'CineMind Member'}
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -735,10 +470,9 @@ export default function WalletPage() {
               </span>
               <div className="text-4xl font-extrabold tracking-tight text-white flex items-baseline gap-1 mt-0.5">
                 <span className="text-2xl text-purple-400 font-bold">{getCurrencySymbol(wallet?.currency || 'USD')}</span>
-                {(wallet?.balance ?? 0.0).toLocaleString(undefined, {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
+                {wallet
+                  ? wallet.balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                  : '—'}
                 <span className="text-xs font-mono text-zinc-400 ml-1.5 font-normal">{wallet?.currency || 'USD'}</span>
               </div>
             </div>
@@ -747,7 +481,7 @@ export default function WalletPage() {
             <div className="relative z-10 flex items-end justify-between pt-2 border-t border-zinc-800/80">
               <div>
                 <span className="text-[9px] font-mono text-zinc-500 uppercase tracking-widest block">
-                  Virtual Account / Card
+                  Wallet ID
                 </span>
                 <div className="flex items-center gap-2 mt-0.5">
                   <span className="font-mono text-xs tracking-wider text-zinc-200">
@@ -758,6 +492,7 @@ export default function WalletPage() {
                   <button
                     onClick={() => setShowCardNumber(!showCardNumber)}
                     className="text-zinc-400 hover:text-white transition p-0.5"
+                    aria-label={showCardNumber ? 'Hide wallet ID' : 'Show wallet ID'}
                     title={showCardNumber ? 'Hide' : 'Reveal'}
                   >
                     {showCardNumber ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
@@ -765,23 +500,17 @@ export default function WalletPage() {
                   <button
                     onClick={copyCardNumber}
                     className="text-zinc-400 hover:text-white transition p-0.5"
-                    title="Copy Card Number"
+                    aria-label="Copy wallet ID"
+                    title="Copy wallet ID"
                   >
                     <Copy className="h-3 w-3" />
                   </button>
                 </div>
               </div>
-
-              <div className="text-right">
-                <span className="text-[9px] font-mono text-zinc-500 uppercase tracking-widest block">
-                  Expires
-                </span>
-                <span className="font-mono text-xs text-zinc-200">11/29</span>
-              </div>
             </div>
           </div>
 
-          {/* Multi-Currency Stored Value Selector */}
+          {/* Wallet currency */}
           <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-zinc-300">Wallet Currency</span>
@@ -789,45 +518,7 @@ export default function WalletPage() {
                 {wallet?.currency || 'USD'} ({getCurrencySymbol(wallet?.currency || 'USD')})
               </span>
             </div>
-            <div className="grid grid-cols-6 gap-1.5">
-              {['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'].map((curr) => (
-                <button
-                  key={curr}
-                  onClick={() => handleCurrencyChange(curr)}
-                  className={`py-1.5 px-2 rounded-lg text-xs font-mono font-bold transition ${
-                    (wallet?.currency || 'USD') === curr
-                      ? 'bg-purple-600 text-white shadow-md shadow-purple-600/30'
-                      : 'bg-zinc-800 text-zinc-400 hover:text-white hover:bg-zinc-700'
-                  }`}
-                >
-                  {curr}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Loyalty & Perks Card */}
-          <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="h-4 w-4 text-purple-400" />
-                <h3 className="text-sm font-bold text-white">Tier Benefits: CineMind Gold VIP</h3>
-              </div>
-              <span className="text-xs font-bold text-amber-400">2.5% Cashback</span>
-            </div>
-            <p className="text-xs text-zinc-400 leading-relaxed">
-              Every dollar spent using CineCash automatically accrues 2.5% stored-value cashback credited directly into this wallet.
-            </p>
-            <div className="space-y-1.5 pt-1">
-              <div className="flex justify-between text-[11px]">
-                <span className="text-zinc-400">Cashback Accumulated This Month</span>
-                <span className="font-bold text-emerald-400">+$14.25</span>
-              </div>
-              <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
-                <div className="h-full rounded-full bg-gradient-to-r from-purple-500 to-amber-400 w-[65%]" />
-              </div>
-              <span className="text-[10px] text-zinc-500 block text-right">$85 to Platinum Tier (5% Cashback)</span>
-            </div>
+            <p className="text-[11px] text-zinc-500">CineCash is held in US dollars.</p>
           </div>
         </div>
 
@@ -838,7 +529,7 @@ export default function WalletPage() {
               <div>
                 <h3 className="text-base font-bold text-white">Instant Stored-Value Top-Up</h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Reload CineCash instantaneously with Stripe Card Gateway or digital banking
+                  Reload CineCash from your card
                 </p>
               </div>
               <span className="rounded-full bg-purple-500/10 border border-purple-500/30 px-3 py-1 text-xs font-bold text-purple-300">
@@ -848,9 +539,7 @@ export default function WalletPage() {
 
             {/* Quick Amount Chips */}
             <div className="mt-6 space-y-3">
-              <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block">
-                Select Top-Up Amount
-              </label>
+              <p className="text-xs font-semibold text-zinc-300 uppercase tracking-wider">Select Top-Up Amount</p>
               <div className="grid grid-cols-4 gap-3">
                 {topUpPresets.slice(0, 4).map((amt) => {
                   const isSelected = !customAmount && topUpAmount === amt
@@ -868,7 +557,7 @@ export default function WalletPage() {
                           : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700 hover:text-white'
                       }`}
                     >
-                      +${amt}
+                      +{getCurrencySymbol(wallet?.currency)}{amt}
                     </button>
                   )
                 })}
@@ -876,9 +565,10 @@ export default function WalletPage() {
 
               {/* Custom Input */}
               <div className="relative mt-2">
-                <span className="absolute left-4 top-1/2 -translate-y-1/2 text-sm text-zinc-500 font-bold">$</span>
+                <span className="absolute left-4 top-1/2 -translate-y-1/2 text-sm text-zinc-500 font-bold">{getCurrencySymbol(wallet?.currency)}</span>
                 <input
                   type="number"
+                  aria-label="Custom top-up amount"
                   min="5"
                   max="1000"
                   step="5"
@@ -890,52 +580,9 @@ export default function WalletPage() {
               </div>
             </div>
 
-            {/* Payment Method Selector */}
-            <div className="mt-6 space-y-3">
-              <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider block">
-                Funding Payment Method
-              </label>
-              <div className="grid grid-cols-3 gap-3">
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('STRIPE_CARD')}
-                  className={`flex flex-col items-center gap-1.5 p-3 rounded-xl border text-xs font-bold transition active:scale-95 ${
-                    paymentMethod === 'STRIPE_CARD'
-                      ? 'border-purple-500 bg-purple-600/20 text-purple-300'
-                      : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <CreditCard className="h-4 w-4" />
-                  Stripe Card
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('APPLE_PAY')}
-                  className={`flex flex-col items-center gap-1.5 p-3 rounded-xl border text-xs font-bold transition active:scale-95 ${
-                    paymentMethod === 'APPLE_PAY'
-                      ? 'border-purple-500 bg-purple-600/20 text-purple-300'
-                      : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <Zap className="h-4 w-4" />
-                  Apple Pay
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('ACH')}
-                  className={`flex flex-col items-center gap-1.5 p-3 rounded-xl border text-xs font-bold transition active:scale-95 ${
-                    paymentMethod === 'ACH'
-                      ? 'border-purple-500 bg-purple-600/20 text-purple-300'
-                      : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <ShieldCheck className="h-4 w-4" />
-                  Direct ACH
-                </button>
-              </div>
-            </div>
+            <p className="mt-6 flex items-center gap-2 text-xs text-zinc-400">
+              <CreditCard className="h-4 w-4 text-purple-400" /> Charged to your card
+            </p>
           </div>
 
           {/* Action Row */}
@@ -943,7 +590,7 @@ export default function WalletPage() {
             <div className="text-xs text-zinc-400">
               <span>Final Credited: </span>
               <span className="font-bold text-white text-sm">
-                ${(customAmount ? parseFloat(customAmount) || 0 : topUpAmount).toFixed(2)}
+                {formatCurrency(finalTopUp, wallet?.currency)}
               </span>
             </div>
 
@@ -955,12 +602,12 @@ export default function WalletPage() {
               {isTopUpLoading ? (
                 <>
                   <RefreshCw className="h-4 w-4 animate-spin" />
-                  Processing Stripe Charge...
+                  Processing...
                 </>
               ) : (
                 <>
                   <Plus className="h-4 w-4" />
-                  Load ${(customAmount ? parseFloat(customAmount) || 0 : topUpAmount).toFixed(2)} to CineCash
+                  Load {formatCurrency(finalTopUp, wallet?.currency)} to CineCash
                 </>
               )}
             </button>
@@ -977,7 +624,7 @@ export default function WalletPage() {
               Real-Time Ledger & Transaction Receipts
             </h3>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Cryptographically timestamped debits, reloads, and SplitMoney squad settlements
+              Debits, reloads, and SplitMoney squad settlements
             </p>
           </div>
 
@@ -1008,12 +655,13 @@ export default function WalletPage() {
           ) : (
             <div className="divide-y divide-zinc-800/80">
               {filteredTransactions.map((tx) => {
-                const isPositive = tx.type.includes('TOP_UP') || tx.type.includes('GRANT') || tx.type.includes('REFUND')
+                const isPositive = isCreditTransaction(tx.type)
                 return (
-                  <div
+                  <button
+                    type="button"
                     key={tx.txnId}
                     onClick={() => setSelectedTxn(tx)}
-                    className="flex items-center justify-between py-4 px-2 hover:bg-zinc-800/40 rounded-xl transition cursor-pointer group"
+                    className="w-full text-left flex items-center justify-between py-4 px-2 hover:bg-zinc-800/40 rounded-xl transition cursor-pointer group"
                   >
                     <div className="flex items-center gap-4">
                       <div
@@ -1047,7 +695,7 @@ export default function WalletPage() {
                           <Clock className="h-3 w-3" />
                           <span>{new Date(tx.timestamp).toLocaleString()}</span>
                           <span>•</span>
-                          <span>Post-Balance: ${tx.balanceAfter.toFixed(2)}</span>
+                          <span>Post-Balance: {formatCurrency(tx.balanceAfter, wallet?.currency)}</span>
                         </div>
                       </div>
                     </div>
@@ -1058,13 +706,13 @@ export default function WalletPage() {
                           isPositive ? 'text-emerald-400' : 'text-zinc-200'
                         }`}
                       >
-                        {isPositive ? '+' : '-'}${Math.abs(tx.amount).toFixed(2)}
+                        {isPositive ? '+' : '-'}{formatCurrency(Math.abs(tx.amount), wallet?.currency)}
                       </span>
                       <span className="block text-[10px] font-semibold text-zinc-500 uppercase mt-0.5">
                         {tx.type}
                       </span>
                     </div>
-                  </div>
+                  </button>
                 )
               })}
             </div>
@@ -1076,14 +724,18 @@ export default function WalletPage() {
 
       {/* Transaction Receipt Modal */}
       {selectedTxn && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="relative w-full max-w-md rounded-3xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5">
+        <Modal
+          label="Transaction receipt"
+          onClose={() => setSelectedTxn(null)}
+          className="relative w-full max-w-md rounded-3xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl space-y-5"
+        >
             <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
               <div className="flex items-center gap-2">
                 <Receipt className="h-4 w-4 text-purple-400" />
                 <h3 className="text-sm font-bold text-white">CineCash Transaction Receipt</h3>
               </div>
               <button
+                aria-label="Close"
                 onClick={() => setSelectedTxn(null)}
                 className="text-zinc-400 hover:text-white p-1 rounded-lg"
               >
@@ -1105,12 +757,12 @@ export default function WalletPage() {
                 <span className="font-mono text-purple-300 font-semibold">{selectedTxn.type}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-zinc-800/60">
-                <span className="text-zinc-400">Amount Charged</span>
-                <span className="text-sm font-extrabold text-white">${selectedTxn.amount.toFixed(2)}</span>
+                <span className="text-zinc-400">Amount</span>
+                <span className="text-sm font-extrabold text-white">{formatCurrency(Math.abs(selectedTxn.amount), wallet?.currency)}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-zinc-800/60">
                 <span className="text-zinc-400">Wallet Balance After</span>
-                <span className="font-mono text-emerald-400 font-bold">${selectedTxn.balanceAfter.toFixed(2)}</span>
+                <span className="font-mono text-emerald-400 font-bold">{formatCurrency(selectedTxn.balanceAfter, wallet?.currency)}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-zinc-800/60">
                 <span className="text-zinc-400">Recorded At</span>
@@ -1126,8 +778,7 @@ export default function WalletPage() {
                 Close Receipt
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   )

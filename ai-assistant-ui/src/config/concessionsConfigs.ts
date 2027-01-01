@@ -1,19 +1,3 @@
-export interface FnbCategoryConfig {
-  id: string
-  label: string
-  icon: string
-  description: string
-}
-
-export const FNB_CATEGORIES: FnbCategoryConfig[] = [
-  { id: 'ALL', label: 'All Items', icon: '🍽️', description: 'Complete gourmet theatrical menu' },
-  { id: 'Combos', label: 'Combos & Bundles', icon: '✨', description: 'Curated value pairings and beverage sets' },
-  { id: 'Popcorn', label: 'Artisanal Popcorn', icon: '🍿', description: 'Truffle butter, caramel, cheddar & warm kettle corn' },
-  { id: 'Beverages', label: 'Craft Beverages', icon: '🥤', description: 'Nitro cold brews, craft sodas & signature mocktails' },
-  { id: 'Hot Food', label: 'Gourmet Hot Food', icon: '🍔', description: 'Angus sliders, flatbreads & loaded nacho platters' },
-  { id: 'Candy', label: 'Theater Confections', icon: '🍬', description: 'Premium chocolates, gummies & imported confections' },
-]
-
 export const DIETARY_OPTIONS = [
   'ALL',
   'Gluten-Free',
@@ -96,18 +80,5 @@ export const ORDER_STATUS_FLOW: Record<string, OrderStatusConfig> = {
     nextPossibleStatuses: [],
   },
 }
-
-export interface PosDiscountPreset {
-  id: 'NONE' | 'STAFF_20' | 'VIP_COMP'
-  label: string
-  rate: number
-  description: string
-}
-
-export const POS_DISCOUNT_PRESETS: PosDiscountPreset[] = [
-  { id: 'NONE', label: 'Standard Rate (0%)', rate: 0, description: 'Default retail menu price' },
-  { id: 'STAFF_20', label: 'Staff Discount (-20%)', rate: 0.2, description: 'Cinema associate meal discount' },
-  { id: 'VIP_COMP', label: 'Executive VIP Comp (100%)', rate: 1.0, description: 'Lounge manager guest courtesy order' },
-]
 
 export const QUICK_CASH_TENDERS = [10, 20, 50, 100] as const

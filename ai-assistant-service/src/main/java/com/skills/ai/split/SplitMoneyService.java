@@ -1,39 +1,29 @@
 package com.skills.ai.split;
 
-import java.util.List;
-import java.util.Optional;
+import com.skills.ai.auth.AuthService.UserProfile;
+import com.skills.ai.patterns.adapter.PaymentMethod;
 
-/**
- * Interface contract for CineMind's SplitMoney Squad & Expense Engine.
- * Supports squad group creation, bill splitting for passes & concessions, and settlement.
- * Adheres to Dependency Inversion (DIP) and Interface Segregation (ISP).
- */
+import java.math.BigDecimal;
+import java.util.List;
+
+/** Shared bills. Every method acts for the given signed-in user, who sees only bills they take part in. */
 public interface SplitMoneyService {
 
-    List<SplitUser> listUsers();
+    /** People a bill can be split with, including the caller. Contact details of others are left out. */
+    List<SplitUser> listUsers(UserProfile caller);
 
-    Optional<SplitUser> getUser(String id);
+    List<SplitGroup> listGroups(UserProfile caller);
 
-    List<SplitGroup> listGroups();
+    SplitGroup createGroup(UserProfile caller, String name, String description, List<String> memberIds);
 
-    Optional<SplitGroup> getGroup(String id);
+    /** The caller is always the payer. Shares add up to the total to the cent. */
+    SplitExpense splitBill(UserProfile caller, String name, BigDecimal total, List<String> memberIds,
+                           String referenceType, String referenceId);
 
-    SplitGroup createGroup(String name, String description, List<String> memberUserIds);
+    List<SplitExpense> listExpenses(UserProfile caller);
 
-    SplitExpense splitBill(
-            String name,
-            double totalAmount,
-            String paidByUserId,
-            List<String> memberUserIds,
-            String referenceType,
-            String referenceId
-    );
+    /** Charges the caller for their own share and credits the payer's wallet. */
+    UserShare settle(UserProfile caller, String expenseId, PaymentMethod method);
 
-    List<SplitExpense> listExpenses();
-
-    Optional<SplitExpense> getExpense(String id);
-
-    UserShare settleShare(String expenseId, String debtorUserId, String paymentMethod);
-
-    SplitBalanceSummary getUserBalances(String userId);
+    SplitBalanceSummary balances(UserProfile caller);
 }

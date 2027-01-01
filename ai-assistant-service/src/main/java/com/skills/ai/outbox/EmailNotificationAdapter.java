@@ -19,7 +19,7 @@ public class EmailNotificationAdapter implements NotificationChannelAdapter {
 
     @Override
     public void dispatch(OutboxEvent event, Map<String, Object> payload) {
-        log.info("[EmailChannelAdapter] Dispatched email receipt for userId={} eventType={} ref={}",
+        log.debug("No email provider is connected; no email sent for user={} event={} ref={}",
                 event.userId(), event.eventType(), event.aggregateId());
     }
 }

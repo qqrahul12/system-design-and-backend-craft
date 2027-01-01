@@ -30,19 +30,19 @@ public class AdminController {
 
     @GetMapping("/analytics")
     public ResponseEntity<Map<String, Object>> getAnalytics() {
-        authService.requireRole(AuthService.UserRole.EXECUTIVE_ADMIN);
+        authService.requirePermission("VIEW_BOX_OFFICE");
         return ResponseEntity.ok(adminAnalyticsService.getDashboardAnalytics());
     }
 
     @PostMapping("/briefing")
     public ResponseEntity<Map<String, Object>> generateBriefing() {
-        authService.requireRole(AuthService.UserRole.EXECUTIVE_ADMIN);
+        authService.requirePermission("VIEW_BOX_OFFICE");
         return ResponseEntity.ok(adminAnalyticsService.getStructuredExecutiveBriefing());
     }
 
     @PostMapping("/recommendations/generate")
     public ResponseEntity<java.util.List<Map<String, Object>>> generateRecommendations() {
-        authService.requireRole(AuthService.UserRole.EXECUTIVE_ADMIN);
+        authService.requirePermission("VIEW_BOX_OFFICE");
         return ResponseEntity.ok(adminAnalyticsService.forceRegenerateAiRecommendations());
     }
 
@@ -66,7 +66,7 @@ public class AdminController {
 
     @GetMapping("/circuit-breaker/status")
     public ResponseEntity<Map<String, Object>> getCircuitBreakerStatus() {
-        authService.requireRole(AuthService.UserRole.EXECUTIVE_ADMIN);
+        authService.requirePermission("ADMIN_ACCESS");
         String state = "CLOSED";
         if (circuitBreakerRegistry != null) {
             var cb = circuitBreakerRegistry.find("stripePaymentService");

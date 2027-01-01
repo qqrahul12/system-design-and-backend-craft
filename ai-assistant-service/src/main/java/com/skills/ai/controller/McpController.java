@@ -1,5 +1,6 @@
 package com.skills.ai.controller;
 
+import com.skills.ai.auth.AuthService;
 import com.skills.ai.mcp.JsonRpcMessage;
 import com.skills.ai.mcp.McpToolDefinition;
 import com.skills.ai.mcp.McpToolRegistry;
@@ -29,6 +30,7 @@ import java.util.Map;
 public class McpController {
 
     private final McpToolRegistry toolRegistry;
+    private final AuthService auth;
 
     @PostMapping
     public ResponseEntity<JsonRpcMessage> handleJsonRpc(@RequestBody JsonRpcMessage request) {
@@ -82,7 +84,7 @@ public class McpController {
                 @SuppressWarnings("unchecked")
                 Map<String, Object> args = (Map<String, Object>) params.getOrDefault("arguments", Map.of());
 
-                McpToolDefinition.CallResult result = toolRegistry.executeTool(toolName, args);
+                McpToolDefinition.CallResult result = toolRegistry.executeTool(auth.requireAuthenticated(), toolName, args);
                 return ResponseEntity.ok(JsonRpcMessage.builder()
                         .jsonrpc("2.0")
                         .id(request.getId())

@@ -1,7 +1,13 @@
 package com.skills.ai.outbox;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.skills.ai.util.JsonUtils;
+import com.skills.ai.web.EventBroadcaster;
+import com.skills.ai.web.LiveStreams;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.listener.ChannelTopic;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -9,7 +15,6 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Sinks;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -31,12 +36,15 @@ public class OutboxServiceImpl implements OutboxService {
 
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
-    private final Sinks.Many<NotificationMessage> notificationSink = Sinks.many().multicast().onBackpressureBuffer();
+    private final EventBroadcaster<NotificationMessage> broadcaster;
 
     public OutboxServiceImpl(
             JdbcTemplate jdbcTemplate,
-            @Autowired(required = false) ObjectMapper objectMapper
+            @Autowired(required = false) ObjectMapper objectMapper,
+            LiveStreams streams,
+            @Qualifier("notificationEventsTopic") ChannelTopic topic
     ) {
+        this.broadcaster = streams.open(topic, NotificationMessage.class);
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper != null ? objectMapper : JsonUtils.getMapper();
     }
@@ -93,7 +101,7 @@ public class OutboxServiceImpl implements OutboxService {
             Map<String, Object> payload,
             String idempotencyKey
     ) {
-        String eventId = "OUT-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        String eventId = "OUT-" + UUID.randomUUID();
         String safeUserId = (userId != null && !userId.isBlank()) ? userId : "usr-guest-anon";
         String safeIdemp = (idempotencyKey != null && !idempotencyKey.isBlank())
                 ? idempotencyKey
@@ -101,8 +109,8 @@ public class OutboxServiceImpl implements OutboxService {
         String payloadJson;
         try {
             payloadJson = objectMapper.writeValueAsString(payload != null ? payload : Map.of());
-        } catch (Exception e) {
-            payloadJson = "{}";
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("The event payload cannot be stored", e);
         }
 
         String insertSql = "INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, user_id, payload_json, idempotency_key, status) " +
@@ -122,11 +130,13 @@ public class OutboxServiceImpl implements OutboxService {
     @Transactional
     public List<OutboxEvent> claimPendingBatch(int limit) {
         String claimSql = "SELECT event_id, aggregate_type, aggregate_id, event_type, user_id, payload_json, idempotency_key, status, retry_count, last_error, next_attempt_at, created_at, processed_at " +
-                          "FROM outbox_events WHERE status = ? AND next_attempt_at <= CURRENT_TIMESTAMP " +
+                          "FROM outbox_events WHERE (status = 'PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP) " +
+                          // claimed by a worker that never finished
+                          "OR (status = 'PROCESSING' AND (claimed_at IS NULL OR claimed_at < CURRENT_TIMESTAMP - INTERVAL '5 minutes')) " +
                           "ORDER BY created_at ASC LIMIT ? FOR UPDATE SKIP LOCKED";
-        List<OutboxEvent> claimed = jdbcTemplate.query(claimSql, outboxRowMapper, "PENDING", limit);
+        List<OutboxEvent> claimed = jdbcTemplate.query(claimSql, outboxRowMapper, limit);
         for (OutboxEvent evt : claimed) {
-            jdbcTemplate.update("UPDATE outbox_events SET status = 'PROCESSING' WHERE event_id = ?", evt.eventId());
+            jdbcTemplate.update("UPDATE outbox_events SET status = 'PROCESSING', claimed_at = CURRENT_TIMESTAMP WHERE event_id = ?", evt.eventId());
         }
         return claimed;
     }
@@ -163,9 +173,9 @@ public class OutboxServiceImpl implements OutboxService {
     @Transactional
     public void saveNotification(NotificationMessage notification) {
         String sql = "INSERT INTO notifications (notification_id, user_id, channel, title, message, event_type, reference_id, is_read, created_at) " +
-                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (notification_id) DO NOTHING";
         Instant ts = notification.createdAt() != null ? notification.createdAt() : Instant.now();
-        jdbcTemplate.update(
+        int inserted = jdbcTemplate.update(
                 sql,
                 notification.notificationId(),
                 notification.userId(),
@@ -177,7 +187,7 @@ public class OutboxServiceImpl implements OutboxService {
                 notification.read(),
                 Timestamp.from(ts)
         );
-        notificationSink.tryEmitNext(notification);
+        if (inserted > 0) broadcaster.publish(notification);
     }
 
     @Override
@@ -199,7 +209,7 @@ public class OutboxServiceImpl implements OutboxService {
 
     @Override
     public Flux<NotificationMessage> getNotificationStream() {
-        return notificationSink.asFlux();
+        return broadcaster.events();
     }
 
     @Override
@@ -213,7 +223,7 @@ public class OutboxServiceImpl implements OutboxService {
     @Transactional
     public boolean retryDeadLetterEvent(String eventId) {
         int updated = jdbcTemplate.update(
-                "UPDATE outbox_events SET status = 'PENDING', retry_count = 0, last_error = NULL, next_attempt_at = CURRENT_TIMESTAMP WHERE event_id = ?",
+                "UPDATE outbox_events SET status = 'PENDING', retry_count = 0, last_error = NULL, next_attempt_at = CURRENT_TIMESTAMP WHERE event_id = ? AND status = 'FAILED_DLQ'",
                 eventId
         );
         return updated > 0;

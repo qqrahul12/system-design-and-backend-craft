@@ -1,298 +1,106 @@
 package com.skills.ai.wallet;
 
-import com.skills.ai.auth.AuthService;
-import com.skills.ai.cache.RedisCache;
-import com.skills.ai.persistence.queries.WalletSqlQueries;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import com.payment.client.PaymentGatewayClient;
+import com.skills.ai.util.AfterCommit;
+import com.skills.ai.web.ApiException;
+import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.ResultSet;
-import java.sql.SQLException;
+import java.math.BigDecimal;
 import java.sql.Timestamp;
-import java.time.Duration;
 import java.time.Instant;
-import java.util.*;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
 
 import static com.skills.ai.persistence.queries.WalletSqlQueries.*;
 
 /**
- * Distributed, relational PostgreSQL-backed implementation of WalletService managing CineMind's Fintech Digital Wallet (CineCash).
- * Enforces ACID transaction boundaries, pessimistic row-level locking (SELECT FOR UPDATE) to eliminate race conditions
- * and double-spending across distributed clusters, with distributed Redis balance caching and an immutable audit trail.
- * Zero hardcoded seed values or in-memory fallback collections: state is 100% authoritative in PostgreSQL (SSOT).
+ * PostgreSQL is the only source of a balance. Every change locks the wallet row first
+ * (SELECT ... FOR UPDATE), so concurrent payments cannot spend the same money twice.
  */
-@Slf4j
 @Service
+@RequiredArgsConstructor
 public class WalletServiceImpl implements WalletService {
 
-    private static final String REDIS_BALANCE_KEY_PREFIX = "cinemind:wallet:balance:";
-    private static final Duration BALANCE_CACHE_TTL = Duration.ofMinutes(15);
+    private static final BigDecimal MAX_AMOUNT = new BigDecimal("10000");
 
-    private final AuthService authService;
-    private final JdbcTemplate jdbcTemplate;
-    private final RedisCache cache;
-
-    public WalletServiceImpl(
-            @Autowired(required = false) AuthService authService,
-            @Autowired(required = false) JdbcTemplate jdbcTemplate,
-            @Autowired(required = false) StringRedisTemplate redisTemplate
-    ) {
-        this.authService = authService;
-        this.jdbcTemplate = jdbcTemplate;
-        this.cache = RedisCache.of(redisTemplate);
-    }
-
-    private String resolveCurrentWalletId() {
-        if (authService != null) {
-            AuthService.UserProfile user = authService.getCurrentUser();
-            if (user != null && user.userId() != null && !user.userId().isBlank()) {
-                return "WLT-" + user.userId().toUpperCase().replace("-", "_");
-            }
-        }
-        return "WLT-GUEST";
-    }
-
-    private void ensureWalletExists(String walletId) {
-        if (jdbcTemplate == null) {
-            throw new IllegalStateException("Database connection required for wallet operations");
-        }
-        try {
-            Integer count = jdbcTemplate.queryForObject(COUNT_WALLET_BY_ID, Integer.class, walletId);
-            if (count == null || count == 0) {
-                jdbcTemplate.update(INSERT_WALLET, walletId);
-                log.info("Provisioned new wallet: id={}", walletId);
-            }
-        } catch (Exception e) {
-            log.warn("Failed ensuring wallet exists for {}: {}", walletId, e.getMessage());
-        }
-    }
-
-    private void updateRedisCache(String walletId, double newBalance) {
-        cache.set(REDIS_BALANCE_KEY_PREFIX + walletId, String.valueOf(newBalance), BALANCE_CACHE_TTL);
-    }
+    private final JdbcTemplate jdbc;
+    private final PaymentGatewayClient cardGateway;
 
     @Override
-    public WalletSummary getWalletSummary() {
-        return getWalletSummary(resolveCurrentWalletId());
-    }
-
-    @Override
-    public WalletSummary getWalletSummary(String walletId) {
-        String targetWalletId = (walletId != null && !walletId.isBlank()) ? walletId : resolveCurrentWalletId();
-        if (jdbcTemplate == null) {
-            return new WalletSummary(targetWalletId, "USD", 0.00, 0, Collections.emptyList());
-        }
-
-        ensureWalletExists(targetWalletId);
-
-        String currency = "USD";
-        Double currentBalance = null;
-        try {
-            Map<String, Object> row = jdbcTemplate.queryForMap(SELECT_WALLET_BY_ID, targetWalletId);
-            if (row != null) {
-                currency = (String) row.getOrDefault("currency", "USD");
-                Object b = row.get("balance");
-                if (b instanceof Number n) {
-                    currentBalance = n.doubleValue();
-                }
-            }
-        } catch (Exception ignored) {}
-
-        // Override with Redis-cached balance if available (sub-millisecond read)
-        currentBalance = cache.get(REDIS_BALANCE_KEY_PREFIX + targetWalletId)
-                .map(Double::parseDouble)
-                .orElse(currentBalance);
-
-        if (currentBalance == null) {
-            currentBalance = jdbcTemplate.queryForObject(
-                    SELECT_BALANCE_BY_ID, Double.class, targetWalletId
-            );
-        }
-
-        double bal = (currentBalance != null) ? Math.round(currentBalance * 100.0) / 100.0 : 0.0;
-        List<WalletTransaction> txns = jdbcTemplate.query(
-                SELECT_RECENT_TRANSACTIONS,
-                this::mapRowToTransaction,
-                targetWalletId
-        );
-
-        return new WalletSummary(targetWalletId, currency, bal, txns.size(), txns);
+    @Transactional
+    public WalletSummary summary(String userId) {
+        String walletId = walletId(userId);
+        jdbc.update(INSERT_WALLET, walletId);
+        BigDecimal balance = jdbc.queryForObject(SELECT_BALANCE_BY_ID, BigDecimal.class, walletId);
+        Integer count = jdbc.queryForObject(COUNT_TRANSACTIONS, Integer.class, walletId);
+        List<WalletTransaction> recent = jdbc.query(SELECT_RECENT_TRANSACTIONS, (rs, i) -> new WalletTransaction(
+                rs.getString("transaction_id"), rs.getString("type"), rs.getBigDecimal("amount"),
+                rs.getBigDecimal("balance_after"), rs.getString("description"),
+                rs.getTimestamp("created_at").toInstant()), walletId);
+        return new WalletSummary(walletId, "USD", "$", balance, count == null ? 0 : count, recent);
     }
 
     @Override
     @Transactional
-    public WalletSummary updateCurrency(String newCurrency) {
-        return updateCurrency(resolveCurrentWalletId(), newCurrency);
+    public WalletTransaction topUp(String userId, BigDecimal amount) {
+        checkAmount(amount);
+        var payment = cardGateway.processPayment("TOPUP-" + UUID.randomUUID(), amount);
+        if (!payment.success()) throw ApiException.paymentDeclined("The card payment did not go through. You were not charged.");
+        AfterCommit.onRollback(() -> cardGateway.refundPayment(payment.transactionId(), amount));
+        return credit(userId, amount, "TOP_UP", "Wallet reload by card");
     }
 
     @Override
     @Transactional
-    public WalletSummary updateCurrency(String walletId, String newCurrency) {
-        if (newCurrency == null || newCurrency.isBlank()) {
-            throw new IllegalArgumentException("Currency code cannot be blank");
+    public WalletTransaction debit(String userId, BigDecimal amount, String type, String description) {
+        checkAmount(amount);
+        BigDecimal balance = lock(walletId(userId));
+        if (balance.compareTo(amount) < 0) {
+            throw ApiException.paymentDeclined("Not enough CineCash: you have $" + balance + " and need $" + amount + ".");
         }
-        String cleanCurrency = newCurrency.toUpperCase().trim();
-        Set<String> validCurrencies = Set.of("USD", "EUR", "GBP", "CAD", "AUD", "JPY");
-        if (!validCurrencies.contains(cleanCurrency)) {
-            throw new IllegalArgumentException("Unsupported currency: " + cleanCurrency + ". Supported: " + validCurrencies);
-        }
-        String targetWalletId = (walletId != null && !walletId.isBlank()) ? walletId : resolveCurrentWalletId();
-        ensureWalletExists(targetWalletId);
-        jdbcTemplate.update(UPDATE_WALLET_CURRENCY, cleanCurrency, Timestamp.from(Instant.now()), targetWalletId);
-        log.info("Updated currency for wallet {}: {}", targetWalletId, cleanCurrency);
-        return getWalletSummary(targetWalletId);
+        return apply(userId, amount, balance.subtract(amount), type, description);
     }
 
     @Override
     @Transactional
-    public WalletTransaction topUp(double amount, String paymentMethod) {
-        return topUp(resolveCurrentWalletId(), amount, paymentMethod);
+    public WalletTransaction credit(String userId, BigDecimal amount, String type, String description) {
+        checkAmount(amount);
+        return apply(userId, amount, lock(walletId(userId)).add(amount), type, description);
     }
 
     @Override
     @Transactional
-    public WalletTransaction topUp(String walletId, double amount, String paymentMethod) {
-        if (amount <= 0) {
-            throw new IllegalArgumentException("Top-up amount must be positive");
-        }
-        if (jdbcTemplate == null) {
-            throw new IllegalStateException("Database connection required for wallet reload");
-        }
+    public void lockAll(String... userIds) {
+        Arrays.stream(userIds).map(WalletServiceImpl::walletId).distinct().sorted().forEach(this::lock);
+    }
 
-        String targetWalletId = (walletId != null && !walletId.isBlank()) ? walletId : resolveCurrentWalletId();
-        ensureWalletExists(targetWalletId);
+    private BigDecimal lock(String walletId) {
+        jdbc.update(INSERT_WALLET, walletId);
+        return jdbc.queryForObject(SELECT_BALANCE_FOR_UPDATE, BigDecimal.class, walletId);
+    }
 
-        // Pessimistic Row Lock: SELECT ... FOR UPDATE ensures zero concurrent race conditions across cluster pods
-        Double currentBalance = jdbcTemplate.queryForObject(
-                SELECT_BALANCE_FOR_UPDATE, Double.class, targetWalletId
-        );
-        double current = (currentBalance != null) ? currentBalance : 0.0;
-        double updated = Math.round((current + amount) * 100.0) / 100.0;
+    private WalletTransaction apply(String userId, BigDecimal amount, BigDecimal newBalance, String type, String description) {
         Instant now = Instant.now();
-
-        jdbcTemplate.update(
-                UPDATE_WALLET_BALANCE,
-                updated, Timestamp.from(now), targetWalletId
-        );
-
-        String txnId = "TXN-TOPUP-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-        String desc = "Wallet reload via " + (paymentMethod != null ? paymentMethod : "Stripe Instant ACH / Card");
-
-        jdbcTemplate.update(
-                INSERT_WALLET_TRANSACTION,
-                txnId, targetWalletId, "TOP_UP", amount, updated, desc, Timestamp.from(now)
-        );
-
-        updateRedisCache(targetWalletId, updated);
-        log.info("Wallet {} credited: amount={}, balance={}", targetWalletId, amount, updated);
-        return new WalletTransaction(txnId, "TOP_UP", amount, updated, desc, now);
+        String walletId = walletId(userId);
+        String txnId = "TXN-" + UUID.randomUUID();
+        jdbc.update(UPDATE_WALLET_BALANCE, newBalance, Timestamp.from(now), walletId);
+        jdbc.update(INSERT_WALLET_TRANSACTION, txnId, walletId, type, amount, newBalance, description, Timestamp.from(now));
+        return new WalletTransaction(txnId, type, amount, newBalance, description, now);
     }
 
-    @Override
-    @Transactional
-    public WalletTransaction debit(double amount, String type, String description) {
-        return debit(resolveCurrentWalletId(), amount, type, description);
+    private static void checkAmount(BigDecimal amount) {
+        if (amount == null || amount.signum() <= 0 || amount.stripTrailingZeros().scale() > 2
+                || amount.compareTo(MAX_AMOUNT) > 0) {
+            throw ApiException.badRequest("Enter an amount between $0.01 and $10,000.");
+        }
     }
 
-    @Override
-    @Transactional
-    public WalletTransaction debit(String walletId, double amount, String type, String description) {
-        if (amount <= 0) {
-            throw new IllegalArgumentException("Debit amount must be positive");
-        }
-        if (jdbcTemplate == null) {
-            throw new IllegalStateException("Database connection required for wallet debit");
-        }
-
-        String targetWalletId = (walletId != null && !walletId.isBlank()) ? walletId : resolveCurrentWalletId();
-        ensureWalletExists(targetWalletId);
-
-        // Pessimistic Row Lock: SELECT ... FOR UPDATE eliminates double-spend across cluster nodes
-        Double currentBalance = jdbcTemplate.queryForObject(
-                SELECT_BALANCE_FOR_UPDATE, Double.class, targetWalletId
-        );
-        double current = (currentBalance != null) ? currentBalance : 0.0;
-        if (current < amount) {
-            throw new IllegalStateException(String.format("Insufficient wallet funds: Available $%.2f, Required $%.2f", current, amount));
-        }
-        double updated = Math.round((current - amount) * 100.0) / 100.0;
-        Instant now = Instant.now();
-
-        jdbcTemplate.update(
-                UPDATE_WALLET_BALANCE,
-                updated, Timestamp.from(now), targetWalletId
-        );
-
-        String txnId = "TXN-DEBIT-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-        String txnType = (type != null) ? type : "TICKET_PAYMENT";
-        String desc = (description != null) ? description : "CineMind 1-Click Purchase";
-
-        jdbcTemplate.update(
-                INSERT_WALLET_TRANSACTION,
-                txnId, targetWalletId, txnType, amount, updated, desc, Timestamp.from(now)
-        );
-
-        updateRedisCache(targetWalletId, updated);
-        log.info("Wallet {} debited: amount={}, balance={}, desc='{}'", targetWalletId, amount, updated, desc);
-        return new WalletTransaction(txnId, txnType, amount, updated, desc, now);
-    }
-
-    @Override
-    @Transactional
-    public WalletTransaction creditRefund(double amount, String reason) {
-        return creditRefund(resolveCurrentWalletId(), amount, reason);
-    }
-
-    @Override
-    @Transactional
-    public WalletTransaction creditRefund(String walletId, double amount, String reason) {
-        if (amount <= 0) {
-            throw new IllegalArgumentException("Refund amount must be positive");
-        }
-        if (jdbcTemplate == null) {
-            throw new IllegalStateException("Database connection required for wallet refund");
-        }
-
-        String targetWalletId = (walletId != null && !walletId.isBlank()) ? walletId : resolveCurrentWalletId();
-        ensureWalletExists(targetWalletId);
-
-        Double currentBalance = jdbcTemplate.queryForObject(
-                SELECT_BALANCE_FOR_UPDATE, Double.class, targetWalletId
-        );
-        double current = (currentBalance != null) ? currentBalance : 0.0;
-        double updated = Math.round((current + amount) * 100.0) / 100.0;
-        Instant now = Instant.now();
-
-        jdbcTemplate.update(
-                UPDATE_WALLET_BALANCE,
-                updated, Timestamp.from(now), targetWalletId
-        );
-
-        String txnId = "TXN-REFUND-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-        String desc = (reason != null) ? reason : "Ticket/Order Refund";
-
-        jdbcTemplate.update(
-                INSERT_WALLET_TRANSACTION,
-                txnId, targetWalletId, "REFUND", amount, updated, desc, Timestamp.from(now)
-        );
-
-        updateRedisCache(targetWalletId, updated);
-        log.info("Wallet {} refund credited: amount={}, balance={}", targetWalletId, amount, updated);
-        return new WalletTransaction(txnId, "REFUND", amount, updated, desc, now);
-    }
-
-    private WalletTransaction mapRowToTransaction(ResultSet rs, int rowNum) throws SQLException {
-        return new WalletTransaction(
-                rs.getString("transaction_id"),
-                rs.getString("type"),
-                rs.getDouble("amount"),
-                rs.getDouble("balance_after"),
-                rs.getString("description"),
-                rs.getTimestamp("created_at").toInstant()
-        );
+    private static String walletId(String userId) {
+        return "WLT-" + userId.toUpperCase(Locale.ROOT).replace("-", "_");
     }
 }

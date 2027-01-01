@@ -22,7 +22,6 @@ import NextLink from 'next/link'; // Import Next.js Link for client-side navigat
 
 const JoinGroup = () => {
     const [groupCode, setGroupCode] = useState('');
-    const [userName, setUserName] = useState('');
     const [showCreateGroup, setShowCreateGroup] = useState(false);
     const [newGroupName, setNewGroupName] = useState('');
     const [newGroupDesc, setNewGroupDesc] = useState('');
@@ -32,21 +31,19 @@ const JoinGroup = () => {
 
     const handleJoinGroup = async () => {
         try {
-            console.log('Joining group with code:', groupCode, 'and name:', userName);
             setIsJoiningLoading(true);
             setJoinError('');
-            await joinGroup(groupCode, userName);
+            await joinGroup(groupCode);
             
             // Reset fields on success
             setGroupCode('');
-            setUserName('');
             
             // You could also redirect to the group page here
             // For example: router.push(`/groups/${response.groupId}`);
             
         } catch (error) {
             console.error("Failed to join group:", error);
-            setJoinError('Failed to join group. Please check the group code and try again.');
+            setJoinError(error instanceof Error ? error.message : 'Failed to join group.');
         } finally {
             setIsJoiningLoading(false);
         }
@@ -92,22 +89,13 @@ const JoinGroup = () => {
                         onChange={e => setGroupCode(e.target.value)}
                         disabled={isJoiningLoading}
                     />
-                    <TextField
-                        label="Your Name"
-                        variant="outlined"
-                        fullWidth
-                        margin="normal"
-                        value={userName}
-                        onChange={e => setUserName(e.target.value)}
-                        disabled={isJoiningLoading}
-                    />
                     <Button
                         variant="contained"
                         color="primary"
                         fullWidth
                         sx={{ mt: 2 }}
                         onClick={handleJoinGroup}
-                        disabled={!groupCode || !userName || isJoiningLoading}
+                        disabled={!groupCode || isJoiningLoading}
                         startIcon={isJoiningLoading ? <CircularProgress size={20} color="inherit" /> : null}
                     >
                         {isJoiningLoading ? 'Joining...' : 'Join Group'}

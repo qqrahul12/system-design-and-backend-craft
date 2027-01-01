@@ -11,6 +11,7 @@ import com.promoservice.engine.evaluator.ASTRuleEngine;
 import com.promoservice.engine.stacking.StackingResolver;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.*;
 
 /**
@@ -44,8 +45,9 @@ public class DefaultStackingResolver implements StackingResolver {
         }
 
         // 1. Filter qualified promotions using ASTRuleEngine
+        Instant now = Instant.now();
         List<PromotionDefinition> qualifiedPromos = candidatePromotions.stream()
-                .filter(PromotionDefinition::isActive)
+                .filter(p -> p.isEffectiveAt(now))
                 .filter(p -> astRuleEngine.evaluate(p.getConditionRoot(), cart, actor))
                 .toList();
 
