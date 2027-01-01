@@ -1,5 +1,7 @@
-# Only for scripts/test-deploy.sh: backups go to a throwaway volume.
+# Only for scripts/test-deploy.sh: free local ports, and a throwaway volume for backups.
 services:
+  caddy:
+    ports: !override ["127.0.0.1::80", "127.0.0.1::443"]
   backup:
     volumes: ["backup-data:/backups"]
 volumes:

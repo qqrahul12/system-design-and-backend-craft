@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the production setup in deploy/ on this computer: HTTPS, the end-to-end suite through it, a backup, and a restore.
-# Uses ports 80 and 443 and its own volumes, and removes them afterwards. Needs Docker Compose and Node.
+# Uses free ports and its own volumes, and removes them afterwards. Needs Docker Compose and Node.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT/deploy"
@@ -28,10 +28,12 @@ sql() { $COMPOSE exec -T postgres psql -U cinemind -Atc "$1"; }
 $COMPOSE build -q
 $COMPOSE up -d --wait --wait-timeout 300
 $COMPOSE exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$WORK/ca.crt"
-web() { curl -sS --cacert "$WORK/ca.crt" "$@"; }
+HTTP="$($COMPOSE port caddy 80 | tr -d '\r')" HTTPS="$($COMPOSE port caddy 443 | tr -d '\r')"
+# Requests the normal addresses, and connects to the ports that Docker picked
+web() { curl -sS --cacert "$WORK/ca.crt" --connect-to "localhost:80:$HTTP" --connect-to "localhost:443:$HTTPS" "$@"; }
 
 echo "Website"
-check "http:// goes to https://" '[ "$(curl -s -o /dev/null -w "%{redirect_url}" http://localhost/booking)" = https://localhost/booking ]'
+check "http:// goes to https://" '[ "$(web -o /dev/null -w "%{redirect_url}" http://localhost/booking)" = https://localhost/booking ]'
 check "the booking page opens" 'web -f https://localhost/booking | has "<html"'
 check "the website calls this domain" '$COMPOSE exec -T ui grep -rq "https://localhost" .next/static && ! $COMPOSE exec -T ui grep -rq "localhost:8080" .next/static'
 check "internal pages are not public" '[ "$(web -o /dev/null -w "%{http_code}" https://localhost/actuator/health)" = 404 ]'
@@ -40,7 +42,7 @@ check "the session cookie needs HTTPS" 'web -D - -o /dev/null -H "Content-Type: 
 check "live updates arrive without delay" 'web -N -m 3 "https://localhost/api/v1/tickets/seats/stream" 2>/dev/null | has heartbeat'
 check "WebSockets reach the API" '[[ "$(web --http1.1 -m 5 -o /dev/null -w "%{http_code}" -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGVzdHRlc3R0ZXN0dGVzdA==" https://localhost/ws/agents)" =~ ^(101|401|403)$ ]]'
 check "only Caddy has public ports" '[ "$($COMPOSE ps --format "{{.Service}} {{.Ports}}" | grep -- "->" | cut -d" " -f1)" = caddy ]'
-NODE_EXTRA_CA_CERTS="$WORK/ca.crt" E2E_API_URL=https://localhost "$NODE" "$ROOT/test-suite.mjs"
+NODE_EXTRA_CA_CERTS="$WORK/ca.crt" E2E_API_URL="https://localhost:${HTTPS##*:}" "$NODE" "$ROOT/test-suite.mjs"
 
 echo "Backup and restore"
 check "the first backup already has the tables" '$COMPOSE exec -T backup sh -c "pg_restore --list /backups/cinemind-*.dump" | has "TABLE DATA public seats"'
