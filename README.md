@@ -85,6 +85,10 @@ cd ai-assistant-ui && pnpm install && pnpm dev   # UI on :3000
 Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env` to create an administrator, or `DEMO_PERSONAS_ENABLED=true` to try each role with one click.
 AI answers need `GEMINI_API_KEY` or `GROQ_API_KEY`; everything else works without them. A new database has no films: add them as the administrator.
 
+### Put it online
+
+[deploy/README.md](deploy/README.md) runs the whole site on one small server, with HTTPS and daily backups.
+
 ### Contribute
 
 Read [DEVELOPMENT.md](DEVELOPMENT.md), and run `./.agents/skills/code-review/scripts/verify-all.sh` before you push.

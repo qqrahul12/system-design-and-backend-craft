@@ -37,6 +37,7 @@ build/
 .env
 .env.*
 !.env.example
+/deploy/backups/
 
 ### Node / Next.js Frontend ###
 **/node_modules/

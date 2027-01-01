@@ -1,0 +1,12 @@
+# Gets and renews the HTTPS certificate for DOMAIN by itself, and sends http:// visitors to https://.
+{$DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+	@api path /api/* /ws/*
+	reverse_proxy @api api:8080
+	reverse_proxy ui:3000
+}
