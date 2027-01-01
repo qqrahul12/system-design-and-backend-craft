@@ -1,4 +1,5 @@
 export * from './apiClient';
+export * from './liveStream';
 export * from './authService';
 export * from './movieService';
 export * from './walletService';

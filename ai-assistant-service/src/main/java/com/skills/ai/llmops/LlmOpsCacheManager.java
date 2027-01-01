@@ -1,131 +1,78 @@
 package com.skills.ai.llmops;
 
-import lombok.AllArgsConstructor;
-import lombok.Builder;
-import lombok.Data;
-import lombok.NoArgsConstructor;
+import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * High-Performance LLM Response Cache and Telemetry Ledger.
- *
- * <p>Key LLMOps Features:
- * <ul>
- *   <li>Exact-match SHA-256 Prompt & Provider hashing.</li>
- *   <li>Response memoization with TTL expiration.</li>
- *   <li>Real-time telemetry counters (Hit Rate, Saved Latency, Total Tokens).</li>
- * </ul>
- * </p>
- */
-@Data
+/** Bounded cache of real model answers. Outage messages must never be stored here. */
+@Component
 public class LlmOpsCacheManager {
 
-    private static final LlmOpsCacheManager INSTANCE = new LlmOpsCacheManager();
+    public record CachedEntry(String response, String model, Instant expiresAt, long originalLatencyMs) {}
 
-    public static LlmOpsCacheManager getInstance() {
-        return INSTANCE;
-    }
+    private static final int MAX_ENTRIES = 1000;
+    private static final long TTL_SECONDS = 3600;
 
-    @Data
-    @Builder
-    @NoArgsConstructor
-    @AllArgsConstructor
-    public static class CachedEntry {
-        private String response;
-        private String model;
-        private Instant expiresAt;
-        private long originalLatencyMs;
-    }
+    private final Map<String, CachedEntry> cache = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CachedEntry> eldest) {
+            return size() > MAX_ENTRIES;
+        }
+    });
+    private final AtomicLong requests = new AtomicLong();
+    private final AtomicLong hits = new AtomicLong();
+    private final AtomicLong savedLatencyMs = new AtomicLong();
 
-    private final Map<String, CachedEntry> cache = new ConcurrentHashMap<>();
-
-    // Metrics counters
-    private final AtomicLong totalRequests = new AtomicLong(0);
-    private final AtomicLong cacheHits = new AtomicLong(0);
-    private final AtomicLong cacheMisses = new AtomicLong(0);
-    private final AtomicLong totalSavedLatencyMs = new AtomicLong(0);
-
-    private LlmOpsCacheManager() {}
-
-    /**
-     * Computes deterministic SHA-256 Cache Key from prompt, provider, and system context.
-     */
-    public String generateKey(String provider, String prompt) {
+    /** Includes the system prompt, so a changed schedule or menu gets a fresh answer. */
+    public String key(String provider, String systemPrompt, String message) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            String raw = provider + ":" + prompt.trim();
-            byte[] hash = digest.digest(raw.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder();
-            for (byte b : hash) {
-                hex.append(String.format("%02x", b));
-            }
-            return hex.toString();
+            return HexFormat.of().formatHex(digest.digest(
+                    String.join("\0", provider, systemPrompt, message.trim()).getBytes(StandardCharsets.UTF_8)));
         } catch (NoSuchAlgorithmException e) {
-            return String.valueOf((provider + ":" + prompt).hashCode());
+            throw new IllegalStateException(e);
         }
     }
 
-    /**
-     * Looks up cached response. Automatically handles expiration.
-     */
-    public CachedEntry get(String key) {
-        totalRequests.incrementAndGet();
+    public Optional<CachedEntry> get(String key) {
+        requests.incrementAndGet();
         CachedEntry entry = cache.get(key);
-
-        if (entry != null) {
-            if (Instant.now().isBefore(entry.getExpiresAt())) {
-                cacheHits.incrementAndGet();
-                totalSavedLatencyMs.addAndGet(entry.getOriginalLatencyMs());
-                return entry;
-            } else {
-                cache.remove(key); // Evict expired
-            }
-        }
-
-        cacheMisses.incrementAndGet();
-        return null;
+        if (entry == null || Instant.now().isAfter(entry.expiresAt())) return Optional.empty();
+        hits.incrementAndGet();
+        savedLatencyMs.addAndGet(entry.originalLatencyMs());
+        return Optional.of(entry);
     }
 
-    /**
-     * Stores LLM response in cache with TTL.
-     */
-    public void put(String key, String response, String model, long latencyMs, long ttlSeconds) {
-        cache.put(key, CachedEntry.builder()
-                .response(response)
-                .model(model)
-                .expiresAt(Instant.now().plusSeconds(ttlSeconds > 0 ? ttlSeconds : 3600))
-                .originalLatencyMs(latencyMs)
-                .build());
+    public void put(String key, String response, String model, long latencyMs) {
+        cache.put(key, new CachedEntry(response, model, Instant.now().plusSeconds(TTL_SECONDS), latencyMs));
     }
 
     public Map<String, Object> getMetrics() {
-        long total = totalRequests.get();
-        long hits = cacheHits.get();
-        double hitRate = total > 0 ? ((double) hits / total) * 100.0 : 0.0;
-
+        long total = requests.get();
+        long hit = hits.get();
         return Map.of(
                 "totalRequests", total,
-                "cacheHits", hits,
-                "cacheMisses", cacheMisses.get(),
-                "hitRatePercentage", Math.round(hitRate * 10.0) / 10.0,
-                "totalSavedLatencyMs", totalSavedLatencyMs.get(),
+                "cacheHits", hit,
+                "cacheMisses", total - hit,
+                "hitRatePercentage", total == 0 ? 0.0 : Math.round(hit * 1000.0 / total) / 10.0,
+                "totalSavedLatencyMs", savedLatencyMs.get(),
                 "activeCachedEntries", cache.size(),
-                "estimatedCostSavedUsd", Math.round((hits * 0.0003) * 10000.0) / 10000.0
-        );
+                "estimatedCostSavedUsd", Math.round(hit * 3.0) / 10000.0); // assumes $0.0003 a call
     }
 
     public void clear() {
         cache.clear();
-        totalRequests.set(0);
-        cacheHits.set(0);
-        cacheMisses.set(0);
-        totalSavedLatencyMs.set(0);
+        requests.set(0);
+        hits.set(0);
+        savedLatencyMs.set(0);
     }
 }

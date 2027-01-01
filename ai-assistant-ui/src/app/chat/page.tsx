@@ -19,7 +19,9 @@ import {
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react'
-import { sessionService, llmopsService, SessionSummary } from '@/services'
+import { sessionService, llmopsService, getErrorMessage, SessionSummary } from '@/services'
+import { useAuth } from '@/hooks/useAuth'
+import { safeHref } from '@/lib/safeHref'
 
 interface Message {
   id: string
@@ -97,7 +99,9 @@ function parseInlineMarkdown(text: string) {
     }
     const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/)
     if (linkMatch) {
-      const href = linkMatch[2]
+      // The text comes from a model, so only plain web links become clickable
+      const href = safeHref(linkMatch[2])
+      if (!href) return linkMatch[1]
       const isInternal = href.startsWith('/')
       if (isInternal) {
         return (
@@ -299,6 +303,7 @@ function MessageBubble({ message }: { message: Message }) {
 
 // ── Main chat page ────────────────────────────────────────────────────────────
 export default function ChatPage() {
+  const { isAuthenticated } = useAuth()
   const [sessionId, setSessionId] = useState<string>(() => `session-${Date.now()}`)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [showHistory, setShowHistory] = useState<boolean>(true)
@@ -314,7 +319,14 @@ export default function ChatPage() {
   const inputRef  = useRef<HTMLInputElement>(null)
   const abortRef  = useRef<AbortController | null>(null)
 
+  // Stop a running answer when the page is left
+  useEffect(() => () => abortRef.current?.abort(), [])
+
   const loadSessions = useCallback(async () => {
+    if (!isAuthenticated) {
+      setSessions([])
+      return
+    }
     setIsLoadingSessions(true)
     try {
       const data = await sessionService.listSessions()
@@ -325,14 +337,15 @@ export default function ChatPage() {
     } finally {
       setIsLoadingSessions(false)
     }
-  }, [])
+  }, [isAuthenticated])
 
   useEffect(() => {
     loadSessions()
   }, [loadSessions])
 
   const persistSession = useCallback(async (currentSessionId: string, currentMsgs: Message[]) => {
-    if (currentMsgs.length <= 1) return
+    // History belongs to an account; a guest's conversation stays on this page
+    if (!isAuthenticated || currentMsgs.length <= 1) return
     const userFirstMsg = currentMsgs.find((m) => m.role === 'user')?.content || 'New Conversation'
     const title = userFirstMsg.length > 30 ? userFirstMsg.substring(0, 30) + '...' : userFirstMsg
     const lastMsg = currentMsgs[currentMsgs.length - 1]?.content || ''
@@ -363,7 +376,7 @@ export default function ChatPage() {
     } catch (e) {
       console.warn('Failed to persist session:', e)
     }
-  }, [])
+  }, [isAuthenticated])
 
   const startNewChat = () => {
     abortRef.current?.abort()
@@ -381,10 +394,10 @@ export default function ChatPage() {
     setIsLoading(false)
     if (s.events && s.events.length > 0) {
       setMessages(
-        s.events.map((e: any) => ({
+        s.events.map((e) => ({
           id: e.id || `msg-${Math.random()}`,
-          role: e.role,
-          content: e.content,
+          role: e.role ?? 'assistant',
+          content: e.content ?? '',
           model: e.model,
           timestamp: e.timestamp ? new Date(e.timestamp) : new Date(),
         }))
@@ -411,7 +424,7 @@ export default function ChatPage() {
         startNewChat()
       }
     } catch (err) {
-      console.warn('Failed to delete session:', err)
+      setError(getErrorMessage(err, 'The conversation could not be deleted'))
     }
   }
 
@@ -453,10 +466,6 @@ export default function ChatPage() {
       abortRef.current = controller
 
       const response = await llmopsService.streamChatMessage(text, provider, controller.signal)
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`)
-      }
 
       // Insert empty AI bubble
       setMessages((prev) => [...prev, aiMsg])
@@ -612,6 +621,7 @@ export default function ChatPage() {
                     <button
                       onClick={(e) => handleDeleteSession(e, s.sessionId)}
                       className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-red-500/20 text-zinc-500 hover:text-red-400 transition"
+                      aria-label="Delete thread"
                       title="Delete thread"
                     >
                       <Trash2 className="h-3 w-3" />
@@ -754,6 +764,7 @@ export default function ChatPage() {
             <input
               ref={inputRef}
               type="text"
+              aria-label="Message"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}

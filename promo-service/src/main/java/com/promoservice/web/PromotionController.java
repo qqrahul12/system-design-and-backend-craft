@@ -1,16 +1,13 @@
 package com.promoservice.web;
 
-import com.promoservice.domain.*;
-import com.promoservice.domain.impl.*;
-import com.promoservice.dto.*;
-import com.promoservice.engine.concurrency.ReservationManager;
-import com.promoservice.engine.stacking.StackingResolver;
-import com.promoservice.repository.PromotionRepository;
-import org.springframework.beans.factory.annotation.Qualifier;
+import com.promoservice.domain.ValidationResult;
+import com.promoservice.dto.ApiResponse;
+import com.promoservice.dto.CompletePromoRequest;
+import com.promoservice.dto.ReservePromoRequest;
+import com.promoservice.dto.ValidateCartRequest;
+import com.promoservice.engine.concurrency.ReservationManager.ReservationResult;
+import com.promoservice.service.PromotionService;
 import org.springframework.web.bind.annotation.*;
-
-import java.util.List;
-import java.util.Map;
 
 /**
  * REST Controller providing HTTP endpoints for Promo Service.
@@ -19,81 +16,50 @@ import java.util.Map;
 @RequestMapping("/v1/promotions")
 public class PromotionController {
 
-    private final StackingResolver stackingResolver;
-    private final ReservationManager reservationManager;
-    private final PromotionRepository promotionRepository;
+    private final PromotionService promotionService;
 
-    public PromotionController(StackingResolver stackingResolver,
-                               @Qualifier("redisLuaReservationManager") ReservationManager reservationManager,
-                               PromotionRepository promotionRepository) {
-        this.stackingResolver = stackingResolver;
-        this.reservationManager = reservationManager;
-        this.promotionRepository = promotionRepository;
+    public PromotionController(PromotionService promotionService) {
+        this.promotionService = promotionService;
     }
 
     /**
      * POST /v1/promotions/validate
-     * Evaluates configured tenant active promotions against a cart context and calculates optimal discounts.
+     * Evaluates the tenant's current promotions against a cart and calculates the best discount.
      */
     @PostMapping("/validate")
     public ApiResponse<ValidationResult> validateCart(@RequestBody ValidateCartRequest request) {
-        String tenantId = TenantContext.getTenantId();
-        CartContext cart = request.toCartContext(tenantId);
-        Actor actor = request.toActor();
-
-        // Dynamically query configured active promotions for this tenant from Repository
-        List<PromotionDefinition> activePromos = promotionRepository.findActivePromotionsByTenantId(tenantId);
-
-        ValidationResult result = stackingResolver.resolve(activePromos, cart, actor);
-        return ApiResponse.ok(result);
+        return ApiResponse.ok(promotionService.validate(TenantContext.getTenantId(), request));
     }
 
     /**
      * POST /v1/promotions/reserve
-     * Atomically reserves a coupon hold during checkout (Two-Phase Phase 1).
+     * Holds one redemption during checkout (phase 1). See {@link PromotionService#reserve} on trusting the actor id.
      */
     @PostMapping("/reserve")
-    public ApiResponse<ReservationManager.ReservationResult> reservePromo(@RequestBody ReservePromoRequest request) {
-        ReservationManager.ReservationResult result = reservationManager.reserve(
-                request.promoId(),
-                request.actorId(),
-                request.maxGlobalLimit() > 0 ? request.maxGlobalLimit() : 100,
-                request.maxPerActorLimit() > 0 ? request.maxPerActorLimit() : 1,
-                request.ttlSeconds() > 0 ? request.ttlSeconds() : 900
-        );
-
-        if (result.success()) {
-            return ApiResponse.ok(result);
-        } else {
-            return ApiResponse.error(result.failureReason());
-        }
+    public ApiResponse<ReservationResult> reservePromo(@RequestBody ReservePromoRequest request) {
+        ReservationResult result = promotionService.reserve(TenantContext.getTenantId(), request);
+        return result.success() ? ApiResponse.ok(result) : ApiResponse.error(result.failureReason());
     }
 
     /**
      * POST /v1/promotions/complete
-     * Commits a promo redemption after payment success (Two-Phase Phase 2).
+     * Commits a redemption after payment success (phase 2).
      */
     @PostMapping("/complete")
     public ApiResponse<String> completeRedemption(@RequestBody CompletePromoRequest request) {
-        boolean committed = reservationManager.commit(request.reservationId());
-        if (committed) {
-            return ApiResponse.ok("Redemption committed for order: " + request.orderId());
-        } else {
-            return ApiResponse.error("Reservation not found or expired");
-        }
+        return promotionService.commit(request.reservationId())
+                ? ApiResponse.ok("Redemption committed for order: " + request.orderId())
+                : ApiResponse.error("Reservation not found or expired");
     }
 
     /**
      * POST /v1/promotions/release
-     * Rolls back a reservation hold if checkout is canceled.
+     * Gives the hold back if checkout is canceled.
      */
     @PostMapping("/release")
     public ApiResponse<String> releaseReservation(@RequestParam String reservationId) {
-        boolean released = reservationManager.release(reservationId);
-        if (released) {
-            return ApiResponse.ok("Reservation released");
-        } else {
-            return ApiResponse.error("Reservation not found");
-        }
+        return promotionService.release(reservationId)
+                ? ApiResponse.ok("Reservation released")
+                : ApiResponse.error("Reservation not found or expired");
     }
 }

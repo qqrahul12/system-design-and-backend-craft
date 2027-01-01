@@ -7,7 +7,19 @@
  * backoff and jitter for transient connection errors and retryable HTTP status codes.
  */
 
+/** The only place the API origin is configured. */
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080';
+export const WS_BASE = process.env.NEXT_PUBLIC_WS_URL ?? API_BASE.replace(/^http/, 'ws');
+
+/** Opens a Server-Sent Events stream that carries the session cookie. The caller must close it. */
+export function openEventStream(path: string): EventSource {
+  return new EventSource(`${API_BASE}${path}`, { withCredentials: true });
+}
+
+/** Header for operations the backend deduplicates. Its presence also makes a POST safe to retry. */
+export function idempotencyHeader(key: string): { 'Idempotency-Key': string } {
+  return { 'Idempotency-Key': key };
+}
 
 export interface RetryConfig {
   /** Maximum number of retry attempts (default: 3) */
@@ -22,11 +34,12 @@ export interface RetryConfig {
   jitterMs?: number;
   /** Per-attempt request timeout in milliseconds (default: 15000ms) */
   timeoutMs?: number;
-  /** HTTP methods eligible for automatic retry on 5xx errors (default: ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE']) */
-  retryableMethods?: string[];
   /** HTTP status codes that trigger a retry (default: [408, 429, 500, 502, 503, 504]) */
   retryableStatusCodes?: number[];
-  /** Custom predicate to determine whether an error or response should trigger a retry */
+  /**
+   * Custom predicate to trigger a retry for errors not retried by default.
+   * It cannot enable retries for a POST or PATCH without an Idempotency-Key.
+   */
   shouldRetry?: (error: unknown, attempt: number) => boolean;
 }
 
@@ -34,6 +47,7 @@ export interface RequestOptions extends RequestInit {
   /**
    * Retry configuration for transient errors.
    * Pass `true` for default retry behavior (3 retries, exponential backoff).
+   * POST and PATCH are only ever retried when they carry an Idempotency-Key header.
    * Pass `false` to disable retries.
    * Or pass custom `RetryConfig`.
    */
@@ -53,6 +67,28 @@ export class ApiError extends Error {
   }
 }
 
+/** Options for calls that wait on a language model, which often take longer than the default timeout. */
+export const AI_REQUEST: RequestOptions = { retry: { timeoutMs: 90000 } };
+
+/** Methods the HTTP spec defines as idempotent, so repeating one cannot duplicate its effect. */
+const IDEMPOTENT_METHODS = ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE'];
+
+function readErrorMessage(body: string): string | undefined {
+  try {
+    const parsed = JSON.parse(body) as { message?: unknown; error?: unknown };
+    if (typeof parsed.message === 'string' && parsed.message) return parsed.message;
+    if (typeof parsed.error === 'string' && parsed.error) return parsed.error;
+  } catch {
+    // Not a JSON error body
+  }
+  return undefined;
+}
+
+/** Text to show the user for any thrown value. */
+export function getErrorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
 const DEFAULT_RETRY_CONFIG: Required<Omit<RetryConfig, 'shouldRetry'>> = {
   retries: 3,
   baseDelayMs: 500,
@@ -60,7 +96,6 @@ const DEFAULT_RETRY_CONFIG: Required<Omit<RetryConfig, 'shouldRetry'>> = {
   backoffFactor: 2,
   jitterMs: 150,
   timeoutMs: 15000,
-  retryableMethods: ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE'],
   retryableStatusCodes: [408, 429, 500, 502, 503, 504],
 };
 
@@ -124,6 +159,10 @@ async function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
   });
 }
 
+function toApiError(response: Response, body: string): ApiError {
+  return new ApiError(response.status, response.statusText, body, readErrorMessage(body));
+}
+
 async function request<T>(endpoint: string, options?: RequestOptions): Promise<T> {
   const url = endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint}`;
   const method = (options?.method ?? 'GET').toUpperCase();
@@ -136,22 +175,16 @@ async function request<T>(endpoint: string, options?: RequestOptions): Promise<T
     shouldRetry: customConfig.shouldRetry,
   };
 
-  const isIdempotent = config.retryableMethods.includes(method);
-  const maxRetries = retryEnabled ? config.retries : 0;
+  const isSafeToRepeat =
+    IDEMPOTENT_METHODS.includes(method) || new Headers(options?.headers).has('Idempotency-Key');
+  const maxRetries = retryEnabled && isSafeToRepeat ? config.retries : 0;
 
   let attempt = 0;
   while (true) {
     const headers = new Headers(options?.headers);
 
-    if (!headers.has('Content-Type') && !(options?.body instanceof FormData)) {
+    if (options?.body && !headers.has('Content-Type') && !(options.body instanceof FormData)) {
       headers.set('Content-Type', 'application/json');
-    }
-
-    if (!headers.has('X-Role') && typeof window !== 'undefined') {
-      const role = localStorage.getItem('cinemind_role');
-      if (role) {
-        headers.set('X-Role', role);
-      }
     }
 
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -163,7 +196,9 @@ async function request<T>(endpoint: string, options?: RequestOptions): Promise<T
         controller.abort(new DOMException(`Request timed out after ${config.timeoutMs}ms`, 'TimeoutError'));
       }, config.timeoutMs);
 
-      if (options?.signal) {
+      if (options?.signal?.aborted) {
+        controller.abort(options.signal.reason);
+      } else if (options?.signal) {
         options.signal.addEventListener('abort', () => {
           clearTimeout(timeoutId);
           controller.abort(options.signal?.reason);
@@ -175,6 +210,7 @@ async function request<T>(endpoint: string, options?: RequestOptions): Promise<T
     try {
       const response = await fetch(url, {
         ...options,
+        credentials: 'include',
         headers,
         signal: attemptSignal,
       });
@@ -187,22 +223,20 @@ async function request<T>(endpoint: string, options?: RequestOptions): Promise<T
         const retryAfterMs = parseRetryAfter(response);
 
         const isExplicitRetry = config.shouldRetry
-          ? config.shouldRetry(new ApiError(status, response.statusText, errorBody), attempt)
+          ? config.shouldRetry(toApiError(response, errorBody), attempt)
           : false;
 
-        const isStatusRetryable =
-          config.retryableStatusCodes.includes(status) &&
-          (isIdempotent || status === 429 || status === 503 || options?.retry === true || typeof options?.retry === 'object');
+        const isStatusRetryable = config.retryableStatusCodes.includes(status);
 
         if (attempt < maxRetries && (isExplicitRetry || isStatusRetryable)) {
           const delay = calculateDelay(attempt, config, retryAfterMs);
-          console.warn(`⚠️ [apiClient] HTTP ${status} on ${method} ${endpoint}. Retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${maxRetries})...`);
+          console.warn(`[apiClient] HTTP ${status} on ${method} ${endpoint}. Retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${maxRetries})...`);
           await sleep(delay, options?.signal);
           attempt++;
           continue;
         }
 
-        throw new ApiError(status, response.statusText, errorBody);
+        throw toApiError(response, errorBody);
       }
 
       const contentType = response.headers.get('content-type');
@@ -221,12 +255,11 @@ async function request<T>(endpoint: string, options?: RequestOptions): Promise<T
 
       const isNetwork = isNetworkError(err);
       const isCustomRetry = config.shouldRetry ? config.shouldRetry(err, attempt) : false;
-      const canRetryNetwork = isNetwork && (isIdempotent || options?.retry === true || typeof options?.retry === 'object' || attempt === 0);
 
-      if (attempt < maxRetries && (isCustomRetry || canRetryNetwork)) {
+      if (attempt < maxRetries && !(err instanceof ApiError) && (isCustomRetry || isNetwork)) {
         const delay = calculateDelay(attempt, config, null);
         const errMsg = err instanceof Error ? err.message : String(err);
-        console.warn(`🔌 [apiClient] Connection failure on ${method} ${endpoint}: ${errMsg}. Retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${maxRetries})...`);
+        console.warn(`[apiClient] Connection failure on ${method} ${endpoint}: ${errMsg}. Retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${maxRetries})...`);
         await sleep(delay, options?.signal);
         attempt++;
         continue;
@@ -266,6 +299,13 @@ export const apiClient = {
       method: 'PATCH',
       body: body instanceof FormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
     }),
+
+  /** Raw streaming response (Server-Sent Events over fetch). Not retried and not timed out. */
+  stream: async (endpoint: string, signal?: AbortSignal): Promise<Response> => {
+    const response = await fetch(`${API_BASE}${endpoint}`, { credentials: 'include', signal });
+    if (!response.ok) throw toApiError(response, await response.text().catch(() => ''));
+    return response;
+  },
 
   delete: <T>(endpoint: string, options?: RequestOptions): Promise<T> =>
     request<T>(endpoint, { ...options, method: 'DELETE' }),

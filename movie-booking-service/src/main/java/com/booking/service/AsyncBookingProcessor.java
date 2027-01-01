@@ -1,61 +1,94 @@
 package com.booking.service;
 
+import com.booking.dto.BookingStatus;
 import com.booking.dto.BookingTask;
-import com.booking.repository.ShowSeatRepository;
+import com.booking.dto.PaymentResult;
+import com.booking.entity.ShowSeatEntity;
+import com.booking.exception.SeatNotFoundException;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 
+/** Checkout of a held seat: start payment, charge, then book or release. */
+@Slf4j
 @Service
 public class AsyncBookingProcessor {
 
-    private final ShowSeatRepository showSeatRepository;
+    private final SeatReservationService seatReservationService;
+    private final PaymentGatewayClient paymentGatewayClient;
+    private final BookingNotifier bookingNotifier;
     private final ExecutorService bookingThreadPool;
 
-    public AsyncBookingProcessor(ShowSeatRepository showSeatRepository,
+    public AsyncBookingProcessor(SeatReservationService seatReservationService,
+                                 PaymentGatewayClient paymentGatewayClient,
+                                 BookingNotifier bookingNotifier,
                                  @Qualifier("bookingThreadPool") ExecutorService bookingThreadPool) {
-        this.showSeatRepository = showSeatRepository;
+        this.seatReservationService = seatReservationService;
+        this.paymentGatewayClient = paymentGatewayClient;
+        this.bookingNotifier = bookingNotifier;
         this.bookingThreadPool = bookingThreadPool;
     }
 
-    /**
-     * TODO Step 1: Implement Asynchronous Booking Pipeline using CompletableFuture
-     * <p>
-     * Pipeline Steps:
-     * 1. Start Stage A: CompletableFuture.supplyAsync(() -> processPayment(task), bookingThreadPool)
-     * 2. Chain Stage B: .thenApplyAsync(paymentSuccess -> sendEmailNotification(task, paymentSuccess), bookingThreadPool)
-     * 3. Handle Exceptions: .exceptionally(ex -> rollbackSeatReservation(task, ex))
-     */
     public CompletableFuture<BookingTask> processBookingAsync(BookingTask task) {
-        return CompletableFuture.supplyAsync(() -> processPayment(task), bookingThreadPool)
-                .thenApplyAsync(paymentSuccess -> sendEmailNotification(task, paymentSuccess), bookingThreadPool)
-                .exceptionally(ex -> rollbackSeatReservation(task, ex));
+        return CompletableFuture.supplyAsync(() -> checkout(task), bookingThreadPool);
     }
 
-    public boolean processPayment(BookingTask task) {
-        System.out.println("[" + Thread.currentThread().getName() + "] Processing payment of $" + task.getAmount() + " for Booking " + task.getBookingId());
-        // Simulating network payment call...
-        return task.getAmount() > 0;
-    }
-
-    public BookingTask sendEmailNotification(BookingTask task, boolean paymentSuccess) {
-        if (!paymentSuccess) {
-            throw new IllegalStateException("Payment Failed for amount: $" + task.getAmount());
+    private BookingTask checkout(BookingTask task) {
+        String bookingId = "BK-" + UUID.randomUUID();
+        ShowSeatEntity seat;
+        try {
+            seat = seatReservationService.startPayment(
+                    task.getShowId(), task.getSeatNumber(), task.getUserId(), bookingId, task.getUserEmail());
+        } catch (SeatNotFoundException e) {
+            log.info("Checkout refused: {}", e.getMessage());
+            task.setStatus(BookingStatus.FAILED);
+            return task;
         }
-        System.out.println("[" + Thread.currentThread().getName() + "] Sending Ticket Confirmation Email to " + task.getUserEmail());
-        task.setStatus("CONFIRMED");
+        task.setBookingId(bookingId);
+        task.setAmount(seat.getPrice()); // the price of the seat, never an amount sent by the client
+        task.setStatus(settle(seat));
         return task;
     }
 
-    public BookingTask rollbackSeatReservation(BookingTask task, Throwable ex) {
-        System.out.println("[" + Thread.currentThread().getName() + "] Pipeline Failed: " + ex.getMessage() + ". Rolling back seat " + task.getSeatNumber());
-        showSeatRepository.findByShowIdAndSeatNumber(task.getShowId(), task.getSeatNumber()).ifPresent(seat -> {
-            seat.setStatus("AVAILABLE");
-            showSeatRepository.saveAndFlush(seat);
-        });
-        task.setStatus("FAILED");
-        return task;
+    /**
+     * Charges a seat in PAYMENT_PENDING and applies the outcome. Repeating it is safe, because the booking id
+     * is the idempotency key. Anything unexpected leaves the seat pending: the user may have paid.
+     */
+    public BookingStatus settle(ShowSeatEntity seat) {
+        boolean newlyConfirmed;
+        try {
+            PaymentResult payment = paymentGatewayClient.charge(seat.getBookingId(), seat.getPrice());
+            switch (payment.status()) {
+                case DECLINED -> {
+                    log.info("Payment for booking {} declined: {}", seat.getBookingId(), payment.reason());
+                    seatReservationService.releaseDeclined(seat.getShowId(), seat.getSeatNumber(), seat.getBookingId());
+                    return BookingStatus.FAILED;
+                }
+                case PENDING -> {
+                    return BookingStatus.PENDING;
+                }
+                default -> newlyConfirmed = seatReservationService.confirmBooking(
+                        seat.getShowId(), seat.getSeatNumber(), seat.getBookingId());
+            }
+        } catch (RuntimeException e) {
+            log.error("Booking {} could not be settled and stays pending", seat.getBookingId(), e);
+            return BookingStatus.PENDING;
+        }
+        if (newlyConfirmed) {
+            notifyUser(seat);
+        }
+        return BookingStatus.CONFIRMED;
+    }
+
+    private void notifyUser(ShowSeatEntity seat) {
+        try {
+            bookingNotifier.bookingConfirmed(seat.getContactEmail(), seat.getBookingId(), seat.getShowId(), seat.getSeatNumber());
+        } catch (RuntimeException e) {
+            log.error("Booking {} is confirmed, but the notification failed", seat.getBookingId(), e);
+        }
     }
 }

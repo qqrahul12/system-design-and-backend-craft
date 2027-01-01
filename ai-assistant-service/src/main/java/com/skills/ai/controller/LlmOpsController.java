@@ -20,7 +20,7 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class LlmOpsController {
 
-    private final LlmOpsCacheManager cacheManager = LlmOpsCacheManager.getInstance();
+    private final LlmOpsCacheManager cacheManager;
     private final AuthService authService;
 
     @GetMapping("/metrics")

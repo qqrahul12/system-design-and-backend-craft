@@ -1,0 +1,6 @@
+spring:
+  application:
+    name: promo-service
+
+server:
+  port: 8083

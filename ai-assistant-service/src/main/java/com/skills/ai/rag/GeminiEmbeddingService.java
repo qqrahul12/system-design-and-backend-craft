@@ -1,10 +1,11 @@
 package com.skills.ai.rag;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.skills.ai.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 
@@ -13,87 +14,61 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Native Gemini Embedding Service using {@code gemini-embedding-001}.
- *
- * <p>Generates dense vector embeddings directly using Google AI Studio API,
- * bypassing external proxy incompatibilities.</p>
+ * Turns text into vectors with Gemini, or with a simple local word hash when no key is configured.
+ * The two are never mixed: vectors from different models cannot be compared.
  */
 @Slf4j
 @Service
 public class GeminiEmbeddingService {
 
-    @Value("${ai.gemini.api-key}")
-    private String geminiApiKey;
+    private static final int LOCAL_DIMENSIONS = 768;
 
-    private final RestClient restClient;
-    private final ObjectMapper objectMapper;
+    private final String apiKey;
+    private final String url;
+    private final boolean remote;
+    private final RestClient client;
 
-    private static final String EMBED_URL =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key=";
-
-    public GeminiEmbeddingService() {
-        this.restClient = RestClient.builder().build();
-        this.objectMapper = new ObjectMapper();
+    public GeminiEmbeddingService(@Value("${ai.gemini.api-key}") String apiKey, @Value("${ai.gemini.embedding-url}") String url) {
+        this.apiKey = apiKey;
+        this.url = url;
+        this.remote = !apiKey.isBlank() && !apiKey.startsWith("your-");
+        SimpleClientHttpRequestFactory timeouts = new SimpleClientHttpRequestFactory();
+        timeouts.setConnectTimeout(3_000);
+        timeouts.setReadTimeout(10_000);
+        this.client = RestClient.builder().requestFactory(timeouts).build();
+        if (!remote) log.info("No Gemini key: the knowledge base uses local word matching.");
     }
 
-    /**
-     * Embeds a single text into a high-dimensional float vector.
-     *
-     * @param text Input text string.
-     * @return List of float values representing the embedding.
-     */
+    /** Stored with each vector, so a search only compares vectors of the same kind. */
+    public String model() {
+        return remote ? "gemini-embedding-001" : "local-word-hash";
+    }
+
     public List<Double> embed(String text) {
+        if (!remote) return localVector(text);
         try {
-            Map<String, Object> payload = Map.of(
-                    "content", Map.of(
-                            "parts", List.of(Map.of("text", text))
-                    )
-            );
-
-            String responseBody = restClient.post()
-                    .uri(EMBED_URL + geminiApiKey)
+            JsonNode reply = client.post().uri(url)
+                    .header("x-goog-api-key", apiKey) // a key in the URL would end up in logs
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(payload)
-                    .retrieve()
-                    .body(String.class);
-
-            JsonNode root = objectMapper.readTree(responseBody);
-            JsonNode valuesNode = root.path("embedding").path("values");
-
+                    .body(Map.of("content", Map.of("parts", List.of(Map.of("text", text)))))
+                    .retrieve().body(JsonNode.class);
             List<Double> vector = new ArrayList<>();
-            if (valuesNode.isArray()) {
-                for (JsonNode val : valuesNode) {
-                    vector.add(val.asDouble());
-                }
-            }
-
-            log.debug("Generated embedding vector of dimension: {}", vector.size());
+            if (reply != null) reply.path("embedding").path("values").forEach(v -> vector.add(v.asDouble()));
+            if (vector.isEmpty()) throw new IllegalStateException("empty embedding");
             return vector;
         } catch (Exception e) {
-            log.warn("Failed to generate embedding from Gemini ({}): falling back to deterministic local semantic vector", e.getMessage());
-            return generateDeterministicLocalVector(text, 768);
+            log.warn("Embedding request failed: {}", e.getMessage());
+            throw ApiException.unavailable("The knowledge base is unavailable right now. Please try again later.");
         }
     }
 
-    private List<Double> generateDeterministicLocalVector(String text, int dim) {
-        List<Double> vector = new ArrayList<>(dim);
-        double[] vals = new double[dim];
-        if (text == null) text = "";
-        String[] words = text.toLowerCase().split("\\W+");
-        for (String word : words) {
-            if (word.isBlank()) continue;
-            int h = word.hashCode();
-            int idx1 = Math.floorMod(h, dim);
-            int idx2 = Math.floorMod(h * 31, dim);
-            vals[idx1] += 1.0;
-            vals[idx2] += 0.5;
+    private static List<Double> localVector(String text) {
+        double[] values = new double[LOCAL_DIMENSIONS];
+        for (String word : text.toLowerCase().split("\\W+")) {
+            if (!word.isBlank()) values[Math.floorMod(word.hashCode(), LOCAL_DIMENSIONS)] += 1;
         }
-        double sumSq = 0.0;
-        for (double v : vals) sumSq += v * v;
-        double norm = sumSq > 0 ? Math.sqrt(sumSq) : 1.0;
-        for (double v : vals) {
-            vector.add(v / norm);
-        }
+        List<Double> vector = new ArrayList<>(LOCAL_DIMENSIONS);
+        for (double v : values) vector.add(v);
         return vector;
     }
 }

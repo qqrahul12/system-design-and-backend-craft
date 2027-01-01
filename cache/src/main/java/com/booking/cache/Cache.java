@@ -12,5 +12,6 @@ public interface Cache<K,V> {
     boolean isEmpty();
     long getHits(K key);
     long getMisses(K key);
+    /** Milliseconds until the entry expires; 0 if absent, Long.MAX_VALUE if it never expires. */
     long getTimeToLive(K key);
 }

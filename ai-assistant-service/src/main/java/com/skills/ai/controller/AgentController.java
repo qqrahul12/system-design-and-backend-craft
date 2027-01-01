@@ -6,62 +6,44 @@ import com.skills.ai.agent.MultiAgentOrchestratorService;
 import com.skills.ai.agent.OrchestrationRequest;
 import com.skills.ai.agent.OrchestrationResponse;
 import com.skills.ai.auth.AuthService;
+import com.skills.ai.auth.AuthService.UserProfile;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
 
-import java.time.Duration;
 import java.util.List;
 
-/**
- * REST Controller exposing Multi-Agent Swarm Orchestration and Roster APIs.
- * Orchestration execution requires AGENT_ORCHESTRATE clearance.
- */
-@Slf4j
 @RestController
 @RequestMapping("/api/v1/agents")
 @RequiredArgsConstructor
-@CrossOrigin(origins = {"http://localhost:3000", "http://localhost:3001"})
 public class AgentController {
 
-    private final MultiAgentOrchestratorService orchestratorService;
-    private final AuthService authService;
+    private final MultiAgentOrchestratorService orchestrator;
+    private final AuthService auth;
 
     @GetMapping("/roster")
-    public List<AgentPersona> getRoster() {
-        return orchestratorService.getAgentRoster();
+    public List<AgentPersona> roster() {
+        return orchestrator.getAgentRoster();
     }
 
+    /** May buy tickets for the caller, so clients must not repeat it automatically. */
     @PostMapping("/orchestrate")
     public OrchestrationResponse orchestrate(@RequestBody OrchestrationRequest request) {
-        authService.requirePermission("AGENT_ORCHESTRATE");
-        log.info("Received Multi-Agent Orchestration request for objective: {}", request.objective());
-        return orchestratorService.orchestrate(request);
+        return orchestrator.orchestrate(request, auth.requirePermission("AGENT_ORCHESTRATE"));
     }
 
+    /** A preview. Browsers reconnect event streams on their own, so this GET never spends money. */
     @GetMapping(value = "/orchestrate/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<ServerSentEvent<AgentExecutionStep>> streamOrchestration(
-            @RequestParam(defaultValue = "Book 2 premier seats for Inception tonight with promo CINE20") String objective,
-            @RequestParam(defaultValue = "gemini") String model) {
-
-        authService.requirePermission("AGENT_ORCHESTRATE");
-        log.info("Streaming Multi-Agent Orchestration for objective: {}", objective);
-        OrchestrationResponse response = orchestratorService.orchestrate(new OrchestrationRequest(objective, model, "SUPERVISOR_DAG"));
-        List<AgentExecutionStep> steps = response.steps();
-
-        // Stream each step with a realistic pacing interval (350ms) for UI animation
-        return Flux.interval(Duration.ofMillis(350))
-                .take(steps.size())
-                .map(index -> {
-                    AgentExecutionStep step = steps.get(index.intValue());
-                    return ServerSentEvent.<AgentExecutionStep>builder()
-                            .id(String.valueOf(step.stepIndex()))
-                            .event("agent-step")
-                            .data(step)
-                            .build();
-                });
+    public Flux<ServerSentEvent<AgentExecutionStep>> preview(@RequestParam String objective,
+                                                             @RequestParam(defaultValue = "gemini") String model) {
+        UserProfile caller = auth.requirePermission("AGENT_ORCHESTRATE");
+        return Flux.<AgentExecutionStep>create(sink -> {
+            orchestrator.orchestrate(new OrchestrationRequest(objective, model, null), caller, false, sink::next, () -> true);
+            sink.complete();
+        }).subscribeOn(Schedulers.boundedElastic())
+                .map(s -> ServerSentEvent.builder(s).id(String.valueOf(s.stepIndex())).event("agent-step").build());
     }
 }

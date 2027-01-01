@@ -1,43 +1,50 @@
 package com.skills.ai.ticket;
 
+import com.skills.ai.auth.AuthService.UserProfile;
+import com.skills.ai.patterns.adapter.PaymentMethod;
 import reactor.core.publisher.Flux;
 
+import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
-/**
- * Service Contract for CineMind Digital Ticketing & Distributed Seat Reservations.
- * Conforms to Interface Segregation Principle (ISP) and Dependency Inversion Principle (DIP).
- */
 public interface TicketService {
 
-    record SeatLock(String lockToken, String movieTitle, String showTime, List<String> seats, Instant expiresAt) {}
+    record SeatLock(String lockToken, String movieTitle, LocalDate showDate, String showTime, String format,
+                    String cinemaId, List<String> seats, Instant expiresAt) {}
+
+    record Quote(List<SeatPlan.Line> items, BigDecimal subtotal, BigDecimal discount, BigDecimal total,
+                 List<String> appliedPromos, List<String> rejectedReasons) {}
+
+    record Cancellation(boolean success, BigDecimal refundedAmount, String refundMethod, String message) {}
 
     record ValidationResult(boolean valid, String code, String message, DigitalTicket ticket) {}
 
-    Flux<Map<String, Object>> getSeatEvents();
+    Flux<Map<String, Object>> seatEvents();
 
-    SeatLock acquireSeatLock(String movieTitle, String showTime, List<String> seats);
+    Map<String, Object> seatMap(Screening screening);
 
-    boolean releaseSeatLock(String lockToken);
+    Quote quote(UserProfile user, Screening screening, List<String> seats, String promoCode);
 
-    default Map<String, Object> getAuditoriumSeats(String movieTitle, String showTime) {
-        return getAuditoriumSeats(movieTitle, showTime, null, null, null);
-    }
+    /** Holds seats for ten minutes. {@code replaceToken} is the user's previous hold, released in the same step. */
+    SeatLock hold(UserProfile user, Screening screening, List<String> seats, String replaceToken);
 
-    Map<String, Object> getAuditoriumSeats(String movieTitle, String showTime, String format, String auditorium, String date);
+    boolean releaseHold(UserProfile user, String lockToken);
 
-    DigitalTicket issueTicket(String movieTitle, String showTime, String format, String auditorium, List<String> seats, double totalPaid);
+    int releaseAllHolds();
 
-    DigitalTicket issueTicket(String movieTitle, String showTime, String format, String auditorium, List<String> seats, double totalPaid, Instant issuedAt);
+    /** Reserves, charges and issues in one transaction. */
+    DigitalTicket purchase(UserProfile user, Screening screening, List<String> seats, String promoCode, PaymentMethod method);
 
-    Optional<DigitalTicket> getTicket(String ticketId);
+    DigitalTicket get(UserProfile user, String ticketId);
 
-    List<DigitalTicket> listTickets();
+    List<DigitalTicket> listOwn(UserProfile user);
 
-    ValidationResult validateGatePass(String ticketId, String qrToken);
+    List<DigitalTicket> listAll();
 
-    boolean deleteTicket(String ticketId);
+    Cancellation cancel(UserProfile user, String ticketId);
+
+    ValidationResult admit(String ticketId, String qrToken);
 }

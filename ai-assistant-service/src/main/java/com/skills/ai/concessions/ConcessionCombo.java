@@ -1,5 +1,6 @@
 package com.skills.ai.concessions;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -9,9 +10,9 @@ public record ConcessionCombo(
         String id,
         String name,
         List<ConcessionItem> items,
-        double originalPrice,
-        double comboPrice,
-        double savings,
+        BigDecimal originalPrice,
+        BigDecimal comboPrice,
+        BigDecimal savings,
         String aiRationale,
         String matchedGenre
 ) {}

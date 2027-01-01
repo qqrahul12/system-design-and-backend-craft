@@ -1,33 +1,34 @@
-import { apiClient } from './apiClient';
+import { AI_REQUEST, apiClient } from './apiClient';
 
 export interface LlmOpsMetrics {
   totalRequests: number;
-  blockedAttacks: number;
   cacheHits: number;
   cacheMisses: number;
-  cacheHitRatioPercent: number;
-  averageLatencyMs: number;
-  activeModel: string;
+  hitRatePercentage: number;
+  totalSavedLatencyMs: number;
+  activeCachedEntries: number;
+  estimatedCostSavedUsd: number;
 }
 
-const API_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
-    : 'http://localhost:8080';
+export interface ChatReply {
+  response: string;
+  model?: string;
+  conversationId?: string;
+}
 
 export const llmopsService = {
-  getMetrics: (): Promise<LlmOpsMetrics> =>
-    apiClient.get<LlmOpsMetrics>('/api/v1/llmops/metrics'),
+  getMetrics: (): Promise<LlmOpsMetrics> => apiClient.get<LlmOpsMetrics>('/api/v1/llmops/metrics'),
 
-  clearCache: (): Promise<{ message: string; clearedEntries: number }> =>
+  clearCache: (): Promise<{ status: string; message: string }> =>
     apiClient.post('/api/v1/llmops/cache/clear'),
 
-  sendChatMessage: (payload: { message: string; provider?: string }): Promise<any> =>
-    apiClient.post('/api/v1/chat', payload),
-
-  streamChatMessage: (message: string, provider = 'groq', signal?: AbortSignal): Promise<Response> =>
-    fetch(
-      `${API_BASE}/api/v1/chat/stream?message=${encodeURIComponent(message)}&provider=${encodeURIComponent(provider)}`,
-      { signal }
+  sendChatMessage: (message: string, provider = 'groq', signal?: AbortSignal): Promise<ChatReply> =>
+    apiClient.post<ChatReply>(
+      `/api/v1/chat?provider=${encodeURIComponent(provider)}`,
+      { message },
+      { ...AI_REQUEST, signal }
     ),
+
+  streamChatMessage: (message: string, provider: string, signal?: AbortSignal): Promise<Response> =>
+    apiClient.stream(`/api/v1/chat/stream?${new URLSearchParams({ message, provider })}`, signal),
 };

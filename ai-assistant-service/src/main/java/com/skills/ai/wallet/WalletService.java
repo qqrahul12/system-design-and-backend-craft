@@ -1,96 +1,28 @@
 package com.skills.ai.wallet;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
 
-/**
- * Interface contract for CineMind's Fintech Digital Wallet (CineCash).
- * Defines operations for querying balances, reloading funds, atomic debits, and issuing refunds.
- * Adheres to Dependency Inversion (DIP) and Interface Segregation (ISP).
- */
+/** CineCash: a US-dollar stored balance per user with an append-only transaction log. */
 public interface WalletService {
 
-    record WalletTransaction(
-            String txnId,
-            String type, // "INITIAL_GRANT", "TOP_UP", "TICKET_PAYMENT", "CONCESSIONS_PAYMENT", "REFUND"
-            double amount,
-            double balanceAfter,
-            String description,
-            Instant timestamp
-    ) {}
+    record WalletTransaction(String txnId, String type, BigDecimal amount, BigDecimal balanceAfter,
+                             String description, Instant timestamp) {}
 
-    record WalletSummary(
-            String walletId,
-            String currency,
-            String currencySymbol,
-            double balance,
-            int transactionCount,
-            List<WalletTransaction> recentTransactions
-    ) {
-        public WalletSummary(String walletId, String currency, double balance, int transactionCount, List<WalletTransaction> recentTransactions) {
-            this(walletId, currency, resolveSymbol(currency), balance, transactionCount, recentTransactions);
-        }
+    record WalletSummary(String walletId, String currency, String currencySymbol, BigDecimal balance,
+                         int transactionCount, List<WalletTransaction> recentTransactions) {}
 
-        public static String resolveSymbol(String currency) {
-            if (currency == null) return "$";
-            return switch (currency.toUpperCase().trim()) {
-                case "EUR" -> "€";
-                case "GBP" -> "£";
-                case "CAD" -> "CA$";
-                case "AUD" -> "A$";
-                case "JPY" -> "¥";
-                default -> "$";
-            };
-        }
-    }
+    WalletSummary summary(String userId);
 
-    /**
-     * Retrieves the current wallet summary for the active user.
-     */
-    WalletSummary getWalletSummary();
+    /** Charges the card, then adds the amount to the balance. */
+    WalletTransaction topUp(String userId, BigDecimal amount);
 
-    /**
-     * Retrieves the wallet summary for a specific wallet identifier.
-     */
-    WalletSummary getWalletSummary(String walletId);
+    /** @throws com.skills.ai.web.ApiException 402 when the balance is too low */
+    WalletTransaction debit(String userId, BigDecimal amount, String type, String description);
 
-    /**
-     * Updates the currency of the active user's wallet.
-     */
-    WalletSummary updateCurrency(String newCurrency);
+    WalletTransaction credit(String userId, BigDecimal amount, String type, String description);
 
-    /**
-     * Updates the currency of a specific wallet.
-     */
-    WalletSummary updateCurrency(String walletId, String newCurrency);
-
-    /**
-     * Tops up active user's wallet balance via registered payment gateway.
-     */
-    WalletTransaction topUp(double amount, String paymentMethod);
-
-    /**
-     * Tops up a specific wallet balance.
-     */
-    WalletTransaction topUp(String walletId, double amount, String paymentMethod);
-
-    /**
-     * Atomically debits funds from the active user's wallet.
-     */
-    WalletTransaction debit(double amount, String type, String description);
-
-    /**
-     * Atomically debits funds from a specific wallet.
-     */
-    WalletTransaction debit(String walletId, double amount, String type, String description);
-
-    /**
-     * Credits a refund back to the customer's wallet.
-     */
-    WalletTransaction creditRefund(double amount, String reason);
-
-    /**
-     * Credits a refund back to a specific wallet.
-     */
-    WalletTransaction creditRefund(String walletId, double amount, String reason);
+    /** Locks several wallets in a fixed order, so two transfers in opposite directions cannot deadlock. */
+    void lockAll(String... userIds);
 }

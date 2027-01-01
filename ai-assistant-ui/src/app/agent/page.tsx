@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import Link from 'next/link'
 import {
   Terminal,
@@ -32,54 +32,19 @@ import {
   Ticket,
   UtensilsCrossed,
 } from 'lucide-react'
-import { agentService, authService, type UserPersona, Permissions, rbacPolicyEngine } from '@/services'
+import {
+  agentService,
+  getErrorMessage,
+  Permissions,
+  rbacPolicyEngine,
+  type AgentExecutionStep,
+  type AgentPersona,
+  type McpTool,
+  type SwarmFulfillment,
+} from '@/services'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 import { PRESET_GOALS } from '@/config'
-
-const API_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
-    : 'http://localhost:8080'
-
-const WS_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_WS_URL ?? 'ws://localhost:8080')
-    : 'ws://localhost:8080'
-
-interface AgentPersona {
-  id: string
-  name: string
-  avatar: string
-  role: string
-  description: string
-  assignedTools: string[]
-  modelTier: string
-}
-
-interface AgentExecutionStep {
-  stepIndex: number
-  agentId: string
-  agentName: string
-  avatar: string
-  action: string
-  thought: string
-  toolName: string | null
-  toolInput: Record<string, any> | null
-  toolOutput: string
-  isError: boolean
-  durationMs: number
-  timestamp: string
-}
-
-interface McpTool {
-  name: string
-  description: string
-  inputSchema: {
-    type: string
-    properties?: Record<string, { type: string; description: string }>
-    required?: string[]
-  }
-}
+import { useAuth } from '@/hooks/useAuth'
 
 function parseInlineMarkdown(text: string) {
   const parts = text.split(/(\*\*[^*]+\*\*)/g)
@@ -157,7 +122,7 @@ function SwarmReportRenderer({ content }: { content: string }) {
           </span>
         </div>
         <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[10px] font-mono font-bold text-emerald-400">
-          AUDITED & SYNTHESIZED
+          SYNTHESIZED
         </span>
       </div>
 
@@ -217,16 +182,7 @@ export default function MultiAgentOrchestratorPage() {
   const [completedAgentIds, setCompletedAgentIds] = useState<string[]>([])
   const [steps, setSteps] = useState<AgentExecutionStep[]>([])
   const [finalSynthesis, setFinalSynthesis] = useState<string | null>(null)
-  const [swarmFulfillment, setSwarmFulfillment] = useState<{
-    ticketId?: string
-    txnId?: string
-    movieTitle?: string
-    showTime?: string
-    auditorium?: string
-    seats?: string[]
-    totalPaid?: number
-    orderId?: string
-  } | null>(null)
+  const [swarmFulfillment, setSwarmFulfillment] = useState<SwarmFulfillment | null>(null)
   const [totalDuration, setTotalDuration] = useState<number | null>(null)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [hitlNotice, setHitlNotice] = useState<string | null>(null)
@@ -237,6 +193,9 @@ export default function MultiAgentOrchestratorPage() {
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const reconnectAttemptsRef = useRef(0)
   const isMountedRef = useRef(true)
+  const eventSourceRef = useRef<EventSource | null>(null)
+  // True from START until the socket reports a result, an error or a close
+  const awaitingSocketRef = useRef(false)
 
   // Expandable steps in execution feed
   const [expandedSteps, setExpandedSteps] = useState<Record<number, boolean>>({})
@@ -250,160 +209,105 @@ export default function MultiAgentOrchestratorPage() {
   const [showMcpConsole, setShowMcpConsole] = useState(false)
 
   // Auth RBAC State
-  const [currentUser, setCurrentUser] = useState<UserPersona | null>(null)
-  const [isLoadingAuth, setIsLoadingAuth] = useState(true)
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
+  const isAuthorized = rbacPolicyEngine.hasPermission(currentUser, Permissions.AGENT_ORCHESTRATE)
 
-  useEffect(() => {
-    authService.getCurrentUser()
-      .then((u) => {
-        setCurrentUser(u)
-        setIsLoadingAuth(false)
-      })
-      .catch(() => setIsLoadingAuth(false))
+  const initWebSocket = useCallback(() => {
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current)
+      reconnectTimerRef.current = null
+    }
+
+    const endSocketRun = (message: string | null) => {
+      if (!awaitingSocketRef.current) return
+      awaitingSocketRef.current = false
+      setIsSwarmRunning(false)
+      setActiveAgentId(null)
+      if (message) setStatusMessage(message)
+    }
+
+    const socket = agentService.openSocket()
+    wsRef.current = socket
+
+    socket.onopen = () => {
+      setWsConnected(true)
+      reconnectAttemptsRef.current = 0
+    }
+
+    socket.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data)
+        if (data.type === 'AGENT_STEP') {
+          const step: AgentExecutionStep = data.step
+          setActiveAgentId(step.agentId)
+          setSteps((prev) => [...prev, step])
+          setCompletedAgentIds((prev) => [...prev, step.agentId])
+        } else if (data.type === 'FINAL_SYNTHESIS') {
+          setFinalSynthesis(data.synthesis)
+          if (data.totalDurationMs) setTotalDuration(data.totalDurationMs)
+          setSwarmFulfillment(data)
+          endSocketRun(null)
+        } else if (data.type === 'ERROR') {
+          endSocketRun(data.message || 'The swarm run failed')
+        } else if (data.type === 'INTERRUPTED') {
+          setHitlNotice(data.guidance || 'Human-in-the-Loop intervention acknowledged.')
+        }
+      } catch {
+        // Ignore a malformed frame
+      }
+    }
+
+    socket.onclose = () => {
+      if (!isMountedRef.current || wsRef.current !== socket) return
+      setWsConnected(false)
+      // Not restarted automatically: the run may already have bought tickets
+      endSocketRun('The connection dropped during the run. Check your tickets before launching it again.')
+      if (reconnectAttemptsRef.current < 6) {
+        const delay = Math.min(10000, 1000 * Math.pow(1.8, reconnectAttemptsRef.current) + Math.random() * 300)
+        reconnectAttemptsRef.current += 1
+        reconnectTimerRef.current = setTimeout(initWebSocket, delay)
+      }
+    }
   }, [])
 
-  // Initialize WebSocket if protocol is websocket
+  const handleSelectMcpTool = useCallback((tool: McpTool) => {
+    setSelectedMcpTool(tool.name)
+    const blankArgs = Object.fromEntries((tool.inputSchema.required ?? []).map((name) => [name, '']))
+    setMcpArgsJson(JSON.stringify(blankArgs, null, 2))
+  }, [])
+
+  const loadRoster = useCallback(async () => {
+    try {
+      setAgents(await agentService.getRoster())
+    } catch (err) {
+      setStatusMessage(getErrorMessage(err, 'The agent roster could not be loaded'))
+    }
+  }, [])
+
+  const loadMcpTools = useCallback(async () => {
+    try {
+      const tools = (await agentService.callMcp('tools/list')).result?.tools ?? []
+      setMcpTools(tools)
+      if (tools.length > 0) handleSelectMcpTool(tools[0])
+    } catch (err) {
+      setMcpRawOutput(getErrorMessage(err, 'The MCP tools could not be loaded'))
+    }
+  }, [handleSelectMcpTool])
+
   useEffect(() => {
+    if (!isAuthorized) return
     isMountedRef.current = true
     loadRoster()
     loadMcpTools()
-
-    if (typeof window !== 'undefined') {
-      initWebSocket()
-    }
+    initWebSocket()
 
     return () => {
       isMountedRef.current = false
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current)
-      }
-      if (wsRef.current) {
-        wsRef.current.close()
-      }
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current)
+      wsRef.current?.close()
+      eventSourceRef.current?.close()
     }
-  }, [])
-
-  const initWebSocket = () => {
-    try {
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current)
-        reconnectTimerRef.current = null
-      }
-
-      const socket = new WebSocket(`${WS_BASE}/ws/agents`)
-      wsRef.current = socket
-
-      socket.onopen = () => {
-        setWsConnected(true)
-        reconnectAttemptsRef.current = 0
-        console.log('🔌 [WebSocket] Connected to /ws/agents')
-      }
-
-      socket.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data)
-          if (data.type === 'AGENT_STEP') {
-            const step: AgentExecutionStep = data.step
-            setActiveAgentId(step.agentId)
-            setSteps((prev) => [...prev, step])
-            setCompletedAgentIds((prev) => [...prev, step.agentId])
-          } else if (data.type === 'FINAL_SYNTHESIS') {
-            setFinalSynthesis(data.synthesis)
-            if (data.totalDurationMs) setTotalDuration(data.totalDurationMs)
-            if (data.ticketId) {
-              setSwarmFulfillment({
-                ticketId: data.ticketId,
-                txnId: data.txnId,
-                movieTitle: data.movieTitle,
-                seats: data.seats,
-                totalPaid: data.totalPaid,
-                orderId: data.orderId,
-              })
-            }
-            setIsSwarmRunning(false)
-            setActiveAgentId(null)
-          } else if (data.type === 'INTERRUPTED') {
-            setHitlNotice(data.guidance || 'Human-in-the-Loop intervention acknowledged.')
-          }
-        } catch (e) {
-          console.warn('Failed to parse WS frame:', e)
-        }
-      }
-
-      socket.onclose = (event) => {
-        setWsConnected(false)
-        console.log('🔌 [WebSocket] Closed (code: ' + event.code + ')')
-        // Resilient automatic reconnection with exponential backoff & jitter
-        if (isMountedRef.current && reconnectAttemptsRef.current < 6) {
-          const delay = Math.min(10000, 1000 * Math.pow(1.8, reconnectAttemptsRef.current) + Math.random() * 300)
-          reconnectAttemptsRef.current += 1
-          console.log(`🔌 [WebSocket] Reconnecting in ${Math.round(delay)}ms (attempt ${reconnectAttemptsRef.current}/6)...`)
-          reconnectTimerRef.current = setTimeout(() => {
-            if (isMountedRef.current) {
-              initWebSocket()
-            }
-          }, delay)
-        }
-      }
-
-      socket.onerror = (err) => {
-        console.warn('🔌 [WebSocket] Connection error:', err)
-        setWsConnected(false)
-      }
-    } catch (e) {
-      console.warn('WebSocket init failed:', e)
-    }
-  }
-
-  const loadRoster = async () => {
-    try {
-      const data = await agentService.getRoster()
-      if (data && data.length > 0) {
-        setAgents(data as any)
-      }
-    } catch (err) {
-      console.warn('Failed to load agent roster:', err)
-    }
-  }
-
-  const loadMcpTools = async () => {
-    try {
-      const data = await agentService.callMcp('tools/list')
-      if (data?.result?.tools) {
-        setMcpTools(data.result.tools)
-        if (data.result.tools.length > 0 && !selectedMcpTool) {
-          handleSelectMcpTool(data.result.tools[0])
-        }
-      }
-    } catch (e) {
-      console.warn('MCP tools discovery error:', e)
-    }
-  }
-
-  const handleSelectMcpTool = (tool: McpTool) => {
-    setSelectedMcpTool(tool.name)
-    const sampleArgs: Record<string, any> = {}
-    if (tool.name === 'search_movies') sampleArgs.query = 'Inception'
-    else if (tool.name === 'check_seats') sampleArgs.movieTitle = 'Inception'
-    else if (tool.name === 'reserve_seats') {
-      sampleArgs.movieTitle = 'Inception'
-      sampleArgs.seats = 'B3, B4'
-    } else if (tool.name === 'apply_promocode') {
-      sampleArgs.code = 'CINE20'
-      sampleArgs.baseAmount = 30.0
-    } else if (tool.name === 'process_payment') {
-      sampleArgs.seats = 'B3, B4'
-      sampleArgs.amount = 24.0
-      sampleArgs.paymentMethod = 'card_4242'
-    } else if (tool.name === 'rag_knowledge_search') {
-      sampleArgs.question = 'What is the refund policy?'
-    } else if (tool.name === 'audit_compliance') {
-      sampleArgs.movieTitle = 'Inception'
-      sampleArgs.seatCount = 2
-      sampleArgs.userAge = 22
-    }
-    setMcpArgsJson(JSON.stringify(sampleArgs, null, 2))
-  }
+  }, [isAuthorized, loadRoster, loadMcpTools, initWebSocket])
 
   const executeRawMcpTool = async () => {
     if (!selectedMcpTool || isMcpExecuting) return
@@ -413,8 +317,8 @@ export default function MultiAgentOrchestratorPage() {
       const parsedArgs = JSON.parse(mcpArgsJson)
       const data = await agentService.callMcp('tools/call', { name: selectedMcpTool, arguments: parsedArgs })
       setMcpRawOutput(JSON.stringify(data, null, 2))
-    } catch (err: any) {
-      setMcpRawOutput(`Error: ${err.message}`)
+    } catch (err) {
+      setMcpRawOutput(`Error: ${getErrorMessage(err, 'The tool could not be run')}`)
     } finally {
       setIsMcpExecuting(false)
     }
@@ -446,6 +350,7 @@ export default function MultiAgentOrchestratorPage() {
     setStatusMessage(null)
     setHitlNotice(null)
     setActiveAgentId('supervisor')
+    eventSourceRef.current?.close()
 
     const startClock = Date.now()
 
@@ -455,7 +360,9 @@ export default function MultiAgentOrchestratorPage() {
         initWebSocket()
       }
       setTimeout(() => {
+        if (!isMountedRef.current) return
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          awaitingSocketRef.current = true
           wsRef.current.send(
             JSON.stringify({
               action: 'START',
@@ -473,28 +380,28 @@ export default function MultiAgentOrchestratorPage() {
 
     // 2. Server-Sent Events (SSE) Protocol Mode
     if (protocol === 'sse') {
-      try {
-        const url = `${API_BASE}/api/v1/agents/orchestrate/stream?objective=${encodeURIComponent(
-          activeObjective.trim()
-        )}&model=${selectedModel}`
-        const eventSource = new EventSource(url)
+      const eventSource = agentService.streamOrchestration(activeObjective.trim(), selectedModel)
+      eventSourceRef.current = eventSource
+      let received = 0
 
-        eventSource.addEventListener('agent-step', (event) => {
-          const step: AgentExecutionStep = JSON.parse(event.data)
-          setActiveAgentId(step.agentId)
-          setSteps((prev) => [...prev, step])
-          setCompletedAgentIds((prev) => [...prev, step.agentId])
-        })
+      eventSource.addEventListener('agent-step', (event) => {
+        const step: AgentExecutionStep = JSON.parse(event.data)
+        received += 1
+        setActiveAgentId(step.agentId)
+        setSteps((prev) => [...prev, step])
+        setCompletedAgentIds((prev) => [...prev, step.agentId])
+      })
 
-        eventSource.onerror = () => {
-          eventSource.close()
-          setTotalDuration(Date.now() - startClock)
-          setIsSwarmRunning(false)
-          setActiveAgentId(null)
-        }
-      } catch (err: any) {
-        setStatusMessage(`SSE Error: ${err.message}`)
+      // The browser also reports the normal end of the stream as an error. Closing stops it from
+      // reconnecting, which would run the objective a second time.
+      eventSource.onerror = () => {
+        eventSource.close()
+        setTotalDuration(Date.now() - startClock)
         setIsSwarmRunning(false)
+        setActiveAgentId(null)
+        setStatusMessage(received === 0
+          ? 'The swarm stream could not be opened. Please try again.'
+          : 'Preview finished. This mode never buys anything; use WebSocket or REST to book.')
       }
       return
     }
@@ -505,37 +412,27 @@ export default function MultiAgentOrchestratorPage() {
 
   const runRestOrchestration = async (startClock: number) => {
     try {
-      const data: any = await agentService.orchestrate({
+      const data = await agentService.orchestrate({
         objective: activeObjective.trim(),
         model: selectedModel,
       })
 
-      const receivedSteps: AgentExecutionStep[] = data.steps || []
+      const receivedSteps = data.steps ?? []
       for (let i = 0; i < receivedSteps.length; i++) {
         const step = receivedSteps[i]
         setActiveAgentId(step.agentId)
         await new Promise((r) => setTimeout(r, 400))
+        if (!isMountedRef.current) return
         setSteps((prev) => [...prev, step])
         setCompletedAgentIds((prev) => [...prev, step.agentId])
       }
 
       setFinalSynthesis(data.finalSynthesis)
-      if (data.ticketId) {
-        setSwarmFulfillment({
-          ticketId: data.ticketId,
-          txnId: data.txnId,
-          movieTitle: data.movieTitle,
-          showTime: data.showTime,
-          auditorium: data.auditorium,
-          seats: data.seats,
-          totalPaid: data.totalPaid,
-          orderId: data.orderId,
-        })
-      }
+      setSwarmFulfillment(data)
       setTotalDuration(Date.now() - startClock)
       setActiveAgentId(null)
-    } catch (err: any) {
-      setStatusMessage(`Orchestration error: ${err.message}`)
+    } catch (err) {
+      setStatusMessage(getErrorMessage(err, 'The swarm run failed'))
       setActiveAgentId(null)
     } finally {
       setIsSwarmRunning(false)
@@ -549,11 +446,11 @@ export default function MultiAgentOrchestratorPage() {
   // Visual Topology Node Order
   const topologyOrder = ['supervisor', 'catalog', 'inventory', 'rag_policy', 'billing', 'critic']
 
-  const isAuthorized = Boolean(
-    currentUser && currentUser.isAuthenticated && rbacPolicyEngine.hasPermission(currentUser, Permissions.AGENT_ORCHESTRATE)
-  )
+  if (isLoadingAuth) {
+    return <div className="p-12 text-center text-zinc-500">Loading Agent Swarm...</div>
+  }
 
-  if (!isAuthorized && !isLoadingAuth) {
+  if (!isAuthorized) {
     return (
       <RbacAccessShield
         title="Autonomous Swarm Clearance Required"
@@ -654,9 +551,15 @@ export default function MultiAgentOrchestratorPage() {
               Objective Dispatcher
             </span>
             {protocol === 'websocket' && (
-              <span className="flex items-center gap-1 text-[11px] text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                WS Active (ws://localhost:8080/ws/agents)
+              <span
+                className={`flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border ${
+                  wsConnected
+                    ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20'
+                    : 'text-amber-400 bg-amber-500/10 border-amber-500/20'
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${wsConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                {wsConnected ? 'WS Connected' : 'WS Offline'}
               </span>
             )}
           </div>
@@ -667,7 +570,7 @@ export default function MultiAgentOrchestratorPage() {
                 onClick={sendHitlInterrupt}
                 className="flex items-center gap-1.5 text-xs text-amber-400 bg-amber-500/10 hover:bg-amber-500/20 px-2.5 py-1 rounded border border-amber-500/30 transition-colors"
               >
-                <PauseCircle className="h-3.5 w-3.5" /> Steer / Pause (HITL)
+                <PauseCircle className="h-3.5 w-3.5" /> Stop before payment
               </button>
             )}
             {totalDuration && (
@@ -684,6 +587,7 @@ export default function MultiAgentOrchestratorPage() {
             <Terminal className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-[#666]" />
             <input
               type="text"
+              aria-label="Swarm objective"
               value={activeObjective}
               onChange={(e) => setActiveObjective(e.target.value)}
               placeholder="Submit an autonomous objective for the agent swarm to solve..."
@@ -887,6 +791,8 @@ export default function MultiAgentOrchestratorPage() {
                         {step.durationMs}ms
                       </span>
                       <button
+                        aria-label={isExpanded ? 'Hide step arguments' : 'Show step arguments'}
+                        aria-expanded={isExpanded}
                         onClick={() => toggleStepExpanded(step.stepIndex)}
                         className="text-[#666] hover:text-white p-1 rounded hover:bg-[#222]"
                       >
@@ -914,9 +820,15 @@ export default function MultiAgentOrchestratorPage() {
                         <span className="flex items-center gap-1.5 text-indigo-400">
                           <Wrench className="h-3 w-3" /> MCP Tool: {step.toolName}
                         </span>
-                        <span className="text-emerald-400 flex items-center gap-1">
-                          <Check className="h-3 w-3" /> OK
-                        </span>
+                        {step.isError ? (
+                          <span className="text-rose-400 flex items-center gap-1">
+                            <AlertCircle className="h-3 w-3" /> Failed
+                          </span>
+                        ) : (
+                          <span className="text-emerald-400 flex items-center gap-1">
+                            <Check className="h-3 w-3" /> OK
+                          </span>
+                        )}
                       </div>
 
                       <div className="text-[11px] text-[#ddd] whitespace-pre-wrap bg-[#141414] p-2 rounded border border-[#202020]">
@@ -949,7 +861,7 @@ export default function MultiAgentOrchestratorPage() {
               <ShieldCheck className="h-4 w-4 text-emerald-400" /> Executive Fulfillment Briefing
             </h2>
             {finalSynthesis && (
-              <span className="text-[11px] text-emerald-400 font-medium">Audited & Verified</span>
+              <span className="text-[11px] text-emerald-400 font-medium">Run Complete</span>
             )}
           </div>
 
@@ -970,7 +882,7 @@ export default function MultiAgentOrchestratorPage() {
                       <div className="flex items-center gap-2">
                         <Ticket className="h-4 w-4 text-emerald-400" />
                         <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider">
-                          Cryptographic Gate Pass Active
+                          Ticket Issued
                         </span>
                       </div>
                       <span className="font-mono text-[11px] font-bold text-emerald-300 bg-emerald-500/10 px-2.5 py-0.5 rounded border border-emerald-500/30">
@@ -981,12 +893,13 @@ export default function MultiAgentOrchestratorPage() {
                     <div className="grid grid-cols-2 gap-2 text-xs bg-zinc-950/60 p-2.5 rounded-lg border border-zinc-800">
                       <div>
                         <span className="text-[10px] uppercase text-zinc-500 font-semibold block">Film & Venue</span>
-                        <span className="font-bold text-white text-xs">{swarmFulfillment.movieTitle || 'Inception'}</span>
+                        <span className="font-bold text-white text-xs">{swarmFulfillment.movieTitle ?? '—'}</span>
                       </div>
                       <div>
                         <span className="text-[10px] uppercase text-zinc-500 font-semibold block">Seats & Settled</span>
                         <span className="font-mono text-purple-300 font-bold text-xs">
-                          {swarmFulfillment.seats?.join(', ') || 'B3, B4'} • ${swarmFulfillment.totalPaid?.toFixed(2) || '24.00'}
+                          {swarmFulfillment.seats?.join(', ') || '—'}
+                          {swarmFulfillment.totalPaid != null && ` • $${swarmFulfillment.totalPaid.toFixed(2)}`}
                         </span>
                       </div>
                     </div>
@@ -1014,11 +927,14 @@ export default function MultiAgentOrchestratorPage() {
                   </div>
                 )}
 
-                <div className="pt-4 border-t border-[#222] flex items-center justify-between text-[11px] text-[#777]">
-                  <span className="flex items-center gap-1 text-emerald-400">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> All Agent Constraints Satisfied
-                  </span>
-                  <span>Txn Confirmed</span>
+                <div className="pt-4 border-t border-[#222] text-[11px] text-[#777]">
+                  {swarmFulfillment?.ticketId ? (
+                    <span className="flex items-center gap-1 text-emerald-400">
+                      <CheckCircle2 className="h-3.5 w-3.5" /> Tickets purchased
+                    </span>
+                  ) : (
+                    <span>No tickets were bought in this run</span>
+                  )}
                 </div>
               </div>
             ) : isSwarmRunning ? (
@@ -1086,6 +1002,7 @@ export default function MultiAgentOrchestratorPage() {
                 <p className="text-[11px] text-[#777] font-mono mb-1">Tool Arguments (JSON):</p>
                 <textarea
                   rows={6}
+                  aria-label="Tool arguments as JSON"
                   value={mcpArgsJson}
                   onChange={(e) => setMcpArgsJson(e.target.value)}
                   className="w-full rounded-lg bg-[#141414] border border-[#252525] p-3 text-xs font-mono text-emerald-400 outline-none focus:border-[#7c3aed]"

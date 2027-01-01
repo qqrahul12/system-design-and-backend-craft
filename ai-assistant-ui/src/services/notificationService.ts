@@ -1,4 +1,5 @@
-import { apiClient, API_BASE } from './apiClient';
+import { apiClient } from './apiClient';
+import { openLiveStream, type LiveStream } from './liveStream';
 
 export interface NotificationMessage {
   notificationId: string;
@@ -41,5 +42,6 @@ export const notificationService = {
   retryOutboxEvent: (eventId: string): Promise<{ eventId: string; status: string }> =>
     apiClient.post<{ eventId: string; status: string }>(`/api/v1/outbox/events/${eventId}/retry`),
 
-  getStreamUrl: (): string => `${API_BASE}/api/v1/notifications/stream`,
+  /** Emits `notification` events. The caller must close it. */
+  openStream: (): LiveStream => openLiveStream('/api/v1/notifications/stream'),
 };

@@ -72,4 +72,16 @@ public class CaffeineCacheAdapterTest {
         assertTrue(cache.isEmpty());
         assertEquals(0, cache.size());
     }
+
+    @Test
+    @DisplayName("getTimeToLive counts down and does not affect hit statistics")
+    void timeToLiveIsTheRemainingTime() throws InterruptedException {
+        cache.put("K1", "V1");
+        Thread.sleep(20);
+
+        long remaining = cache.getTimeToLive("K1");
+        assertTrue(remaining > 0 && remaining < 5000, "remaining was " + remaining);
+        assertEquals(0, cache.getTimeToLive("missing"));
+        assertEquals(0, cache.getHits("K1"));
+    }
 }

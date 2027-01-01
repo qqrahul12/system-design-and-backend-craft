@@ -3,13 +3,13 @@ package com.promoservice.domain.impl;
 import com.promoservice.domain.ActionDefinition;
 import com.promoservice.domain.ConditionNode;
 import com.promoservice.domain.PromotionDefinition;
+import com.promoservice.repository.converter.ActionListJsonConverter;
+import com.promoservice.repository.converter.ConditionNodeJsonConverter;
+import jakarta.persistence.*;
+import lombok.*;
 
 import java.time.Instant;
 import java.util.List;
-
-import jakarta.persistence.*;
-import jdk.jfr.Enabled;
-import lombok.*;
 
 /**
  * Entity implementation of PromotionDefinition interface.
@@ -21,8 +21,10 @@ import lombok.*;
 @Entity
 @Table(name = "promotions")
 public class DefaultPromotionDefinition implements PromotionDefinition {
+    private static final int JSON_LENGTH = 65_535;
+
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.UUID)
     String promotionId;
 
     @Column(length = 100, nullable = false)
@@ -34,26 +36,31 @@ public class DefaultPromotionDefinition implements PromotionDefinition {
     @Column(length = 100, nullable = false)
     String promoType;
 
-    @Column(length = 100, nullable = false)
+    /** Null for promotions that need no code. */
+    @Column(length = 100)
     String code;
 
     int priority;
     boolean isExclusive;
     String stackingGroup;
-    @Transient
+
+    @Convert(converter = ConditionNodeJsonConverter.class)
+    @Column(length = JSON_LENGTH)
     ConditionNode conditionRoot;
 
-    @Transient
+    @Convert(converter = ActionListJsonConverter.class)
+    @Column(length = JSON_LENGTH)
     List<ActionDefinition> actions;
 
     Instant startTime;
     Instant endTime;
 
-    @Column(length = 100, nullable = false)
+    @Column(nullable = false)
     boolean active;
 
-    @Override
-    public boolean isActive() {
-        return active;
-    }
+    /** Null means unlimited. */
+    Integer maxRedemptions;
+
+    /** Null means unlimited. */
+    Integer maxRedemptionsPerActor;
 }

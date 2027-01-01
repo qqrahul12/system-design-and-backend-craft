@@ -1,19 +1,21 @@
 package com.skills.ai.patterns.adapter;
 
-/**
- * Adapter Pattern Target Interface:
- * Unifies heterogeneous external & internal payment gateways (Stripe Card, CineMind Wallet, Apple Pay)
- * under a single polymorphic contract adhering to the Open/Closed Principle (OCP).
- */
+import java.math.BigDecimal;
+
+/** Adapter pattern: one interface over every way of paying. */
 public interface PaymentGatewayAdapter {
 
-    PaymentResult processPayment(String orderReference, double amount, String description);
+    PaymentMethod method();
 
-    default PaymentResult refundPayment(String transactionId, double amount, String reason) {
-        return PaymentResult.success(transactionId, getProviderName(), amount, 0.0, "Refund completed via " + getProviderName());
-    }
+    /**
+     * Takes the payment and returns the provider's reference.
+     *
+     * @throws com.skills.ai.web.ApiException 402 when the payment is declined
+     */
+    String charge(String userId, String orderReference, BigDecimal amount, String description);
 
-    String getProviderName();
+    void refund(String userId, String paymentReference, BigDecimal amount, String reason);
 
-    boolean supports(String paymentMethod);
+    /** True when a database rollback does not undo the charge, so it must be refunded explicitly. */
+    boolean external();
 }

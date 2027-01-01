@@ -1,17 +1,17 @@
-import { apiClient } from './apiClient';
+import { AI_REQUEST, apiClient } from './apiClient';
 
 export interface Movie {
   id: number;
   title: string;
   genre: string;
   rating: number;
-  year?: number;
+  year: number;
   releaseDate?: string;
-  duration?: string;
-  price?: number;
-  aiPick?: boolean;
-  synopsis?: string;
-  suggestedSeats?: string[];
+  duration: string;
+  price: number;
+  aiPick: boolean;
+  synopsis: string;
+  suggestedSeats: string[];
   posterUrl?: string;
   auditorium?: string;
   status?: string;
@@ -34,8 +34,6 @@ export interface Auditorium {
   cinemaId?: string;
   name: string;
   format: string;
-  capacity: number;
-  surgeMultiplier: number;
   perk?: string;
   soundSystem?: string;
 }
@@ -74,13 +72,10 @@ export const movieService = {
     apiClient.delete(`/api/v1/movies/${id}`),
 
   aiDraft: (title: string, genreHint?: string): Promise<Movie> =>
-    apiClient.post<Movie>('/api/v1/movies/ai-draft', { title, genreHint }),
-
-  getReviews: (id: number | string): Promise<any> =>
-    apiClient.get<any>(`/api/v1/movies/${id}/reviews`),
+    apiClient.post<Movie>('/api/v1/movies/ai-draft', { title, genre: genreHint }, AI_REQUEST),
 
   ingestCurrentYear: (year: number): Promise<Movie[]> =>
-    apiClient.post<Movie[]>(`/api/v1/movies/ingest-current-year?year=${year}`),
+    apiClient.post<Movie[]>('/api/v1/movies/ingest-current-year', { year }, AI_REQUEST),
 
   getAuditoriums: (): Promise<Auditorium[]> =>
     apiClient.get<Auditorium[]>('/api/v1/movies/auditoriums'),

@@ -2,11 +2,12 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import { RefreshCw, Send, AlertTriangle, CheckCircle2, Clock } from 'lucide-react'
-import { notificationService, type OutboxEvent } from '@/services'
+import { getErrorMessage, notificationService, type OutboxEvent } from '@/services'
 
 export function OutboxMonitorPanel() {
   const [events, setEvents] = useState<OutboxEvent[]>([])
   const [isLoading, setIsLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const [retryingId, setRetryingId] = useState<string | null>(null)
 
   const loadEvents = useCallback(async () => {
@@ -14,8 +15,9 @@ export function OutboxMonitorPanel() {
     try {
       const list = await notificationService.getOutboxEvents(25)
       if (Array.isArray(list)) setEvents(list)
-    } catch {
-      // Silently handle permission or transient network errors
+      setError(null)
+    } catch (err) {
+      setError(getErrorMessage(err, 'Outbox events could not be loaded'))
     } finally {
       setIsLoading(false)
     }
@@ -32,6 +34,8 @@ export function OutboxMonitorPanel() {
     try {
       await notificationService.retryOutboxEvent(eventId)
       await loadEvents()
+    } catch (err) {
+      setError(getErrorMessage(err, 'The event could not be retried'))
     } finally {
       setRetryingId(null)
     }
@@ -59,6 +63,8 @@ export function OutboxMonitorPanel() {
           Refresh Outbox
         </button>
       </div>
+
+      {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
 
       {events.length === 0 ? (
         <p className="text-xs text-zinc-500 py-6 text-center">No outbox events recorded yet.</p>

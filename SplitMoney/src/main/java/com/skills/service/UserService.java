@@ -3,43 +3,72 @@ package com.skills.service;
 import com.skills.model.User;
 import com.skills.model.UserRecord;
 import com.skills.repository.UserRepository;
-import jakarta.persistence.EntityNotFoundException;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.skills.request.RegisterUserRequest;
+import com.skills.request.UpdateUserRequest;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
+import java.util.Locale;
 import java.util.Optional;
 
 @Service
+@RequiredArgsConstructor
+@Transactional
 public class UserService {
 
-    @Autowired
     private final UserRepository userRepository;
+    private final PasswordEncoder passwordEncoder;
 
-    public UserService(UserRepository userRepository) {
-        this.userRepository = userRepository;
+    @Transactional(readOnly = true)
+    public UserRecord findById(String id, String callerId) {
+        requireSelf(id, callerId);
+        return UserRecord.fromUser(require(id));
     }
 
-    public UserRecord findById(String id) throws EntityNotFoundException {
-        Optional<User> user = userRepository.findById(id);
-        if (user.isEmpty()) {
-            throw new EntityNotFoundException("User not found");
+    @Transactional(readOnly = true)
+    public Optional<UserRecord> verifyUser(String email, String password) {
+        return userRepository.findByEmail(normalise(email))
+                .filter(user -> passwordEncoder.matches(password, user.getPasswordHash()))
+                .map(UserRecord::fromUser);
+    }
+
+    public UserRecord register(RegisterUserRequest request) {
+        String email = normalise(request.email());
+        if (userRepository.existsByEmail(email)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Email is already registered");
         }
-        return UserRecord.fromUser(user.get());
+        return UserRecord.fromUser(userRepository.save(new User(request.firstName(), request.lastName(), email,
+                request.phoneNumber(), passwordEncoder.encode(request.password()))));
     }
 
-    public UserRecord verifyUser(String email, String password) {
-        User user = userRepository.findByEmail(email);
-        if (user != null && user.getPassword().equals(password)) {
-            return UserRecord.fromUser(user);
+    public void update(String callerId, UpdateUserRequest request) {
+        User user = require(callerId);
+        user.setFirstName(request.firstName());
+        user.setLastName(request.lastName());
+        user.setPhoneNumber(request.phoneNumber());
+    }
+
+    public void delete(String id, String callerId) {
+        requireSelf(id, callerId);
+        userRepository.delete(require(id));
+    }
+
+    private User require(String id) {
+        return userRepository.findById(id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User not found"));
+    }
+
+    private static void requireSelf(String id, String callerId) {
+        if (!id.equals(callerId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You can only access your own account");
         }
-        return null;
     }
 
-    public User saveUser(User user) {
-        return userRepository.save(user);
-    }
-
-    public void deleteUser(String id) {
-        userRepository.deleteById(id);
+    private static String normalise(String email) {
+        return email.trim().toLowerCase(Locale.ROOT);
     }
 }

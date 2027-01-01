@@ -1,5 +1,6 @@
 package com.skills.ai.agent;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -23,23 +24,6 @@ public record OrchestrationResponse(
         String showTime,
         String auditorium,
         List<String> seats,
-        Double totalPaid,
+        BigDecimal totalPaid,
         String orderId
-) {
-    public OrchestrationResponse(
-            String objective,
-            String executionMode,
-            String modelUsed,
-            String planSummary,
-            String finalSynthesis,
-            List<AgentExecutionStep> steps,
-            List<AgentPersona> agents,
-            List<AgentGraphNode> nodes,
-            List<AgentGraphEdge> edges,
-            long totalDurationMs,
-            boolean success
-    ) {
-        this(objective, executionMode, modelUsed, planSummary, finalSynthesis, steps, agents, nodes, edges, totalDurationMs, success,
-                null, null, null, null, null, null, null, null);
-    }
-}
+) {}

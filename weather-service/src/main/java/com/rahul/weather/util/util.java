@@ -4,6 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 
 public class util {
@@ -14,7 +15,7 @@ public class util {
             for (int i = 0; i < jsonArray.length(); i++) {
                 JSONObject forecast = jsonArray.getJSONObject(i);
                 long timestamp = forecast.getLong("dt");
-                String date = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+                String date = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
                         .format(Instant.ofEpochSecond(timestamp));
                 double temperature = forecast.getJSONObject("main").getDouble("temp");
                 double humidity = forecast.getJSONObject("main").getDouble("humidity");

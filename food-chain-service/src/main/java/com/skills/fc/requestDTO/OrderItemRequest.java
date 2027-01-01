@@ -1,4 +1,9 @@
 package com.skills.fc.requestDTO;
 
-public record OrderItemRequest(String id, int qty) {
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+
+import java.util.UUID;
+
+public record OrderItemRequest(@NotNull UUID id, @Positive int qty) {
 }

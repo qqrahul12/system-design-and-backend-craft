@@ -1,235 +1,122 @@
 package com.skills.ai.controller;
 
 import com.skills.ai.auth.AuthService;
+import com.skills.ai.auth.AuthService.UserProfile;
 import com.skills.ai.idempotency.IdempotentPayment;
-import com.skills.ai.outbox.OutboxService;
-import com.skills.ai.patterns.adapter.PaymentAdapterRegistry;
-import com.skills.ai.patterns.adapter.PaymentGatewayAdapter;
-import com.skills.ai.patterns.adapter.PaymentResult;
-import com.skills.ai.promo.PromoEvaluationRequest;
-import com.skills.ai.promo.PromoEvaluationResult;
-import com.skills.ai.promo.PromoService;
-import com.skills.ai.telemetry.TraceCollectorService;
-import com.skills.ai.telemetry.TraceRecord;
-import com.skills.ai.telemetry.TraceSpan;
+import com.skills.ai.patterns.adapter.PaymentMethod;
 import com.skills.ai.ticket.DigitalTicket;
+import com.skills.ai.ticket.Screening;
+import com.skills.ai.ticket.ScreeningService;
+import com.skills.ai.ticket.SeatPlan;
 import com.skills.ai.ticket.TicketService;
+import com.skills.ai.web.ApiException;
+import com.skills.ai.web.LiveStreams;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
-/**
- * REST Controller for issuing digital passes and auditorium gate scanning validation.
- * Uses PaymentAdapterRegistry (Adapter / Strategy Pattern) to polymorphically authorize payments
- * without hardcoding payment method branches or coupling to specific wallet services.
- */
-@Slf4j
+/** Seat maps, holds, purchases and gate checks. Prices and owners always come from the server. */
 @RestController
 @RequestMapping("/api/v1/tickets")
 @RequiredArgsConstructor
 public class TicketController {
 
-    private final TicketService ticketService;
-    private final AuthService authService;
-    private final PaymentAdapterRegistry paymentAdapterRegistry;
+    public record SeatRequest(String movieTitle, LocalDate showDate, String showTime, String format, String cinemaId,
+                              List<String> seats, String promoCode, String replaceLockToken, PaymentMethod paymentMethod) {}
+    public record SeatPlanResponse(List<SeatPlan.Seat> seats, List<SeatPlan.Tier> tiers) {}
+    public record UnlockRequest(String lockToken) {}
+    public record ValidateRequest(String ticketId, String qrToken) {}
 
-    @Autowired(required = false)
-    private PromoService promoService;
-
-    @Autowired(required = false)
-    private OutboxService outboxService;
-
-    @Autowired(required = false)
-    private TraceCollectorService traceCollectorService;
+    private final TicketService tickets;
+    private final ScreeningService screenings;
+    private final SeatPlan seatPlan;
+    private final AuthService auth;
 
     @GetMapping
-    public List<DigitalTicket> listTickets() {
-        return ticketService.listTickets();
+    public List<DigitalTicket> list(@RequestParam(required = false) String scope) {
+        UserProfile user = auth.requireAuthenticated();
+        if (!"all".equals(scope)) return tickets.listOwn(user);
+        if (!auth.hasPermission("VIEW_BOX_OFFICE") && !auth.hasPermission("SCAN_GATE_PASS")) {
+            throw ApiException.forbidden("Only staff can see every ticket.");
+        }
+        // A QR code admits its bearer, so staff lists leave it out.
+        return tickets.listAll().stream().map(TicketController::withoutQr).toList();
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<DigitalTicket> getTicket(@PathVariable String id) {
-        return ticketService.getTicket(id)
-                .map(ResponseEntity::ok)
-                .orElse(ResponseEntity.notFound().build());
+    public DigitalTicket get(@PathVariable String id) {
+        return tickets.get(auth.requireAuthenticated(), id);
     }
 
     @GetMapping("/seats")
-    public ResponseEntity<Map<String, Object>> getAuditoriumSeats(
-            @RequestParam(required = false) String movie,
-            @RequestParam(required = false) String showtime,
-            @RequestParam(required = false) String format,
-            @RequestParam(required = false) String auditorium,
-            @RequestParam(required = false) String date
-    ) {
-        return ResponseEntity.ok(ticketService.getAuditoriumSeats(movie, showtime, format, auditorium, date));
+    public Map<String, Object> seats(@RequestParam String movie, @RequestParam String showtime, @RequestParam String format,
+                                     @RequestParam String cinemaId,
+                                     @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+        return tickets.seatMap(screenings.resolve(movie, date, showtime, format, cinemaId));
+    }
+
+    /** The seats of an auditorium, and the tiers at their base price, before any format surcharge. */
+    @GetMapping("/seat-plan")
+    public SeatPlanResponse seatPlan(@RequestParam String auditoriumId) {
+        return new SeatPlanResponse(seatPlan.seats(auditoriumId), seatPlan.tiers());
     }
 
     @GetMapping(value = "/seats/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<ServerSentEvent<Map<String, Object>>> streamSeatEvents() {
-        return ticketService.getSeatEvents()
-                .map(data -> ServerSentEvent.<Map<String, Object>>builder()
-                        .event("seat-update")
-                        .data(data)
-                        .build());
+    public Flux<ServerSentEvent<Map<String, Object>>> seatEvents() {
+        return LiveStreams.sse("seat-update", tickets.seatEvents());
+    }
+
+    @PostMapping("/quote")
+    public TicketService.Quote quote(@RequestBody SeatRequest r) {
+        return tickets.quote(auth.getCurrentUser(), screening(r), r.seats(), r.promoCode());
     }
 
     @PostMapping("/lock")
-    public ResponseEntity<TicketService.SeatLock> acquireSeatLock(@RequestBody Map<String, Object> req) {
-        String movie = (String) req.get("movieTitle");
-        String showtime = (String) req.get("showTime");
-        @SuppressWarnings("unchecked")
-        List<String> seats = (List<String>) req.get("seats");
-        if (movie == null || movie.isBlank()) {
-            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "movieTitle is required");
-        }
-        if (showtime == null || showtime.isBlank()) {
-            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "showTime is required");
-        }
-        if (seats == null || seats.isEmpty()) {
-            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "seats are required");
-        }
-        return ResponseEntity.ok(ticketService.acquireSeatLock(movie, showtime, seats));
+    public TicketService.SeatLock lock(@RequestBody SeatRequest r) {
+        return tickets.hold(auth.requireAuthenticated(), screening(r), r.seats(), r.replaceLockToken());
     }
 
     @PostMapping("/unlock")
-    public ResponseEntity<Map<String, Object>> releaseSeatLock(@RequestBody Map<String, String> req) {
-        String lockToken = req.get("lockToken");
-        boolean released = ticketService.releaseSeatLock(lockToken);
-        return ResponseEntity.ok(Map.of("released", released, "lockToken", lockToken != null ? lockToken : ""));
+    public Map<String, Object> unlock(@RequestBody UnlockRequest r) {
+        return Map.of("released", tickets.releaseHold(auth.requireAuthenticated(), r.lockToken()));
+    }
+
+    @PostMapping("/locks/release-all")
+    public Map<String, Object> releaseAll() {
+        auth.requirePermission("MANAGE_THEATRE");
+        return Map.of("released", tickets.releaseAllHolds());
     }
 
     @IdempotentPayment
     @PostMapping("/issue")
-    public DigitalTicket issueTicket(@RequestBody Map<String, Object> req) {
-        String movie = (String) req.get("movieTitle");
-        String showTime = (String) req.getOrDefault("showTime", "7:00 PM");
-        String format = (String) req.getOrDefault("format", "Standard Digital");
-        String auditorium = (String) req.getOrDefault("auditorium", "");
-        @SuppressWarnings("unchecked")
-        List<String> seats = (List<String>) req.get("seats");
-        if (movie == null || movie.isBlank()) {
-            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "movieTitle is required");
-        }
-        if (seats == null || seats.isEmpty()) {
-            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "seats are required");
-        }
-        double amount = req.containsKey("totalPaid") ? ((Number) req.get("totalPaid")).doubleValue() : 0.0;
-        String promoCode = req.get("promoCode") != null ? String.valueOf(req.get("promoCode")) : "";
-        boolean clientAdjustedTotal = Boolean.TRUE.equals(req.get("promoAlreadyApplied"));
-        double evalSubtotal = req.containsKey("originalSubtotal") && req.get("originalSubtotal") != null
-                ? ((Number) req.get("originalSubtotal")).doubleValue()
-                : amount;
-        if (promoService != null && !promoCode.isBlank() && evalSubtotal > 0) {
-            String role = authService.getCurrentUser().role().name();
-            PromoEvaluationResult promoRes = promoService.redeem(
-                    new PromoEvaluationRequest(format, seats.size(), evalSubtotal, promoCode, role)
-            );
-            if (!clientAdjustedTotal && promoRes.valid()) {
-                amount = promoRes.finalTotal();
-            }
-        }
-        java.time.Instant issuedAt = null;
-        if (req.containsKey("issuedAt") && req.get("issuedAt") != null) {
-            try {
-                issuedAt = java.time.Instant.parse(req.get("issuedAt").toString());
-            } catch (Exception ignored) {}
-        }
-
-        String paymentMethod = (String) req.getOrDefault("paymentMethod", "");
-        if (paymentMethod != null && !paymentMethod.isBlank() && amount > 0 && paymentAdapterRegistry != null) {
-            PaymentGatewayAdapter adapter = paymentAdapterRegistry.getAdapter(paymentMethod);
-            PaymentResult payment = adapter.processPayment(movie, amount, "Theatrical pass: " + movie + " (" + String.join(", ", seats) + ")");
-            if (!payment.success()) {
-                throw new IllegalStateException("Payment authorization failed: " + payment.message());
-            }
-            try {
-                return ticketService.issueTicket(movie, showTime, format, auditorium, seats, amount, issuedAt);
-            } catch (Exception e) {
-                adapter.refundPayment(payment.transactionId(), amount, "Automated rollback: ticket issuance failed for " + movie);
-                recordSagaCompensation(movie, seats, amount, e.getMessage());
-                throw e;
-            }
-        }
-
-        return ticketService.issueTicket(movie, showTime, format, auditorium, seats, amount, issuedAt);
-    }
-
-    @PostMapping("/validate")
-    public ResponseEntity<TicketService.ValidationResult> validateGatePass(@RequestBody Map<String, String> req) {
-        authService.requirePermission("SCAN_GATE_PASS");
-        String ticketId = req.get("ticketId");
-        String qrToken = req.get("qrToken");
-        TicketService.ValidationResult result = ticketService.validateGatePass(ticketId, qrToken);
-        return ResponseEntity.ok(result);
+    public DigitalTicket issue(@RequestBody SeatRequest r) {
+        return tickets.purchase(auth.requireAuthenticated(), screening(r), r.seats(), r.promoCode(), r.paymentMethod());
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Map<String, Object>> cancelTicket(@PathVariable String id) {
-        Optional<DigitalTicket> ticketOpt = ticketService.getTicket(id);
-        if (ticketOpt.isEmpty()) {
-            return ResponseEntity.notFound().build();
-        }
-        DigitalTicket ticket = ticketOpt.get();
-        boolean removed = ticketService.deleteTicket(id);
-        if (removed) {
-            if (paymentAdapterRegistry != null && ticket.totalPaid() > 0) {
-                PaymentGatewayAdapter adapter = paymentAdapterRegistry.getAdapter("WALLET");
-                adapter.refundPayment(id, ticket.totalPaid(), "Automated refund for cancelled pass " + id);
-            }
-            return ResponseEntity.ok(Map.of(
-                    "success", true,
-                    "refundedAmount", ticket.totalPaid(),
-                    "message", "Reservation cancelled and $" + ticket.totalPaid() + " refunded to CineCash wallet"
-            ));
-        }
-        return ResponseEntity.notFound().build();
+    public TicketService.Cancellation cancel(@PathVariable String id) {
+        return tickets.cancel(auth.requireAuthenticated(), id);
     }
 
-    private void recordSagaCompensation(String movie, List<String> seats, double amount, String reason) {
-        String userId = authService.getCurrentUser() != null ? authService.getCurrentUser().userId() : "usr-guest-anon";
-        String ref = "SAGA-" + java.util.UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-        if (outboxService != null) {
-            outboxService.enqueueEvent(
-                    "SAGA",
-                    ref,
-                    "SAGA_COMPENSATED",
-                    userId,
-                    Map.of("movieTitle", movie, "seats", seats, "refundedAmount", amount,
-                           "summary", String.format("Compensated $%.2f refund for %s (%s): %s", amount, movie, String.join(", ", seats), reason)),
-                    "SAGA_COMPENSATED:" + ref
-            );
-        }
-        if (traceCollectorService != null) {
-            String traceId = "tr-" + java.util.UUID.randomUUID().toString().substring(0, 8);
-            traceCollectorService.recordTrace(new TraceRecord(
-                    traceId,
-                    "SagaCompensation:TicketRollback",
-                    java.time.Instant.now(),
-                    14L,
-                    "COMPENSATED",
-                    1,
-                    List.of(new TraceSpan(
-                            traceId,
-                            "sp-saga-1",
-                            null,
-                            "CompensatePayment & ReleaseLock",
-                            "TicketController/Saga",
-                            java.time.Instant.now(),
-                            14L,
-                            "OK",
-                            Map.of("movie", movie, "refunded", amount, "reason", String.valueOf(reason))
-                    ))
-            ));
-        }
+    @PostMapping("/validate")
+    public TicketService.ValidationResult validate(@RequestBody ValidateRequest r) {
+        auth.requirePermission("SCAN_GATE_PASS");
+        return tickets.admit(r.ticketId(), r.qrToken());
+    }
+
+    private Screening screening(SeatRequest r) {
+        return screenings.resolve(r.movieTitle(), r.showDate(), r.showTime(), r.format(), r.cinemaId());
+    }
+
+    private static DigitalTicket withoutQr(DigitalTicket t) {
+        return new DigitalTicket(t.ticketId(), t.userId(), t.movieTitle(), t.showDate(), t.showTime(), t.format(), t.cinemaId(),
+                t.auditorium(), t.seats(), t.totalPaid(), t.paymentMethod(), null, t.status(), t.issuedAt(), t.checkedInAt());
     }
 }

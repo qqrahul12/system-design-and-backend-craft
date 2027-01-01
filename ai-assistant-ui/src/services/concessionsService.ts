@@ -1,4 +1,4 @@
-import { apiClient } from './apiClient';
+import { apiClient, idempotencyHeader } from './apiClient';
 
 export interface ConcessionItem {
   id: string;
@@ -7,9 +7,7 @@ export interface ConcessionItem {
   price: number;
   calories: number;
   icon: string;
-  dietaryTags?: string[];
   dietary?: string[];
-  genrePairing?: string[];
   genrePairings?: string[];
   description: string;
   inStock?: boolean;
@@ -17,18 +15,26 @@ export interface ConcessionItem {
 
 export interface ConcessionCombo {
   id: string;
-  title: string;
+  name: string;
   items: ConcessionItem[];
   originalPrice: number;
   comboPrice: number;
   savings: number;
-  curatorNote: string;
-  genre: string;
+  aiRationale: string;
+  matchedGenre: string;
+}
+
+export interface ConcessionOrderLine {
+  id: string;
+  name: string;
+  quantity: number;
+  price: number;
 }
 
 export interface ConcessionOrder {
   orderId: string;
-  items: Array<{ name: string; quantity: number; price: number }>;
+  userId?: string;
+  items: ConcessionOrderLine[];
   totalAmount: number;
   deliverySeat: string;
   status: string;
@@ -36,36 +42,63 @@ export interface ConcessionOrder {
   createdAt: string;
 }
 
+export interface ConcessionCartLine {
+  id: string;
+  quantity: number;
+}
+
+export type ConcessionDiscount = 'NONE' | 'STAFF_20' | 'VIP_COMP';
+export type ConcessionPaymentMethod = 'WALLET' | 'CARD' | 'CASH';
+
+export interface ConcessionQuote {
+  subtotal: number;
+  discount: number;
+  tax: number;
+  total: number;
+}
+
+export interface PlaceConcessionOrderRequest {
+  items: ConcessionCartLine[];
+  deliverySeat: string;
+  paymentMethod: ConcessionPaymentMethod;
+  discountType?: ConcessionDiscount;
+}
+
+/** Server-Sent Events carrying a ConcessionOrder under the event name `order-update`. */
+export const ORDER_EVENTS_PATH = '/api/v1/concessions/orders/stream';
+
 export const concessionsService = {
   getMenu: (): Promise<ConcessionItem[]> =>
     apiClient.get<ConcessionItem[]>('/api/v1/concessions/menu'),
 
-  getOrders: (): Promise<ConcessionOrder[]> =>
-    apiClient.get<ConcessionOrder[]>('/api/v1/concessions/orders'),
+  /** The caller's own orders, or every order with scope 'all' (staff only). */
+  getOrders: (scope?: 'all'): Promise<ConcessionOrder[]> =>
+    apiClient.get<ConcessionOrder[]>(`/api/v1/concessions/orders${scope ? '?scope=all' : ''}`),
 
-  recommendCombos: (genre = 'Sci-Fi', partySize = 2): Promise<ConcessionCombo[]> =>
+  recommendCombos: (genre: string, partySize: number): Promise<ConcessionCombo[]> =>
     apiClient.post<ConcessionCombo[]>('/api/v1/concessions/recommend', { genre, partySize }),
 
-  placeOrder: (payload: {
-    items: Array<{ name: string; quantity: number; price: number }>;
-    deliverySeat: string;
-    total: number;
-    createdAt?: string;
-  }): Promise<ConcessionOrder> =>
-    apiClient.post<ConcessionOrder>('/api/v1/concessions/order', payload),
+  quote: (
+    payload: { items: ConcessionCartLine[]; discountType?: ConcessionDiscount },
+    signal?: AbortSignal
+  ): Promise<ConcessionQuote> =>
+    apiClient.post<ConcessionQuote>('/api/v1/concessions/quote', payload, { signal }),
+
+  /** Charges the payment method and sends the order to the kitchen in one server-side operation. */
+  placeOrder: (payload: PlaceConcessionOrderRequest, idempotencyKey: string): Promise<ConcessionOrder> =>
+    apiClient.post<ConcessionOrder>('/api/v1/concessions/order', payload, {
+      headers: idempotencyHeader(idempotencyKey),
+    }),
 
   updateOrderStatus: (orderId: string, status: string): Promise<ConcessionOrder> =>
-    apiClient.post<ConcessionOrder>(`/api/v1/concessions/orders/${orderId}/status`, { status }),
+    apiClient.post<ConcessionOrder>(`/api/v1/concessions/orders/${encodeURIComponent(orderId)}/status`, { status }),
 
   saveItem: (item: Partial<ConcessionItem>): Promise<ConcessionItem> =>
     apiClient.post<ConcessionItem>('/api/v1/concessions/items', item),
 
-  seedItems: (items: Partial<ConcessionItem>[]): Promise<ConcessionItem[]> =>
-    apiClient.post<ConcessionItem[]>('/api/v1/concessions/seed', items),
-
   toggleStock: (id: string, inStock: boolean): Promise<ConcessionItem> =>
-    apiClient.patch<ConcessionItem>(`/api/v1/concessions/items/${id}/stock`, { inStock }),
+    apiClient.patch<ConcessionItem>(`/api/v1/concessions/items/${encodeURIComponent(id)}/stock`, { inStock }),
 
   deleteItem: (id: string): Promise<void> =>
-    apiClient.delete<void>(`/api/v1/concessions/items/${id}`),
+    apiClient.delete<void>(`/api/v1/concessions/items/${encodeURIComponent(id)}`),
 };

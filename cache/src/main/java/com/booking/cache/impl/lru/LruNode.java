@@ -5,6 +5,6 @@ public class LruNode<K,V> {
     public LruNode<K,V> prev;
     public K key;
     public V value;
-
-   public long ttl;
+    /** Clock reading, in nanoseconds, at which the entry expires. Unused when the cache has no TTL. */
+    public long expiresAtNanos;
 }

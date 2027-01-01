@@ -1,98 +1,77 @@
 package com.skills.ai.rag;
 
-import lombok.extern.slf4j.Slf4j;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.skills.ai.util.AfterCommit;
+import com.skills.ai.util.JsonUtils;
+import jakarta.annotation.PostConstruct;
+import lombok.RequiredArgsConstructor;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
-import java.util.*;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
 
 /**
- * Thread-safe In-Memory Vector Store with Cosine Similarity Search.
- *
- * <p>Provides immediate zero-dependency semantic vector search capabilities,
- * fully swappable with pgvector or Pinecone in production.</p>
+ * Searches vectors in memory and keeps them in PostgreSQL, so they survive a restart.
+ * Other running servers see new documents only after they restart.
  */
-@Slf4j
 @Component
+@RequiredArgsConstructor
 public class InMemoryVectorStore {
 
-    private final Map<String, VectorDocument> documentIndex = new ConcurrentHashMap<>();
+    private final JdbcTemplate jdbc;
+    private final Map<String, VectorDocument> index = new ConcurrentHashMap<>();
 
-    /**
-     * Stores a document chunk with its vector embedding.
-     */
-    public void save(VectorDocument doc) {
-        if (doc.getId() == null) {
-            doc.setId(UUID.randomUUID().toString());
-        }
-        documentIndex.put(doc.getId(), doc);
-        log.info("Saved vector document: id={}, title={}, vectorDim={}",
-                doc.getId(), doc.getTitle(), doc.getEmbedding() != null ? doc.getEmbedding().size() : 0);
+    @PostConstruct
+    void load() {
+        jdbc.query("SELECT * FROM rag_documents", rs -> {
+            VectorDocument doc = VectorDocument.builder().id(rs.getString("id")).title(rs.getString("title"))
+                    .content(rs.getString("content")).embeddingModel(rs.getString("embedding_model"))
+                    .embedding(JsonUtils.fromJson(rs.getString("embedding_json"), new TypeReference<List<Double>>() {}))
+                    .metadata(Map.of("chunkIndex", rs.getInt("chunk_index"), "totalChunks", rs.getInt("total_chunks")))
+                    .build();
+            index.put(doc.getId(), doc);
+        });
     }
 
-    /**
-     * Performs Top-K Semantic Similarity Search using Cosine Similarity.
-     *
-     * @param queryVector Query vector representation.
-     * @param topK Number of closest neighbors to return.
-     * @return List of matching VectorDocuments ordered by highest similarity.
-     */
-    public List<VectorDocument> similaritySearch(List<Double> queryVector, int topK) {
-        if (queryVector == null || queryVector.isEmpty() || documentIndex.isEmpty()) {
-            return Collections.emptyList();
+    /** Replaces everything stored under this title. */
+    @Transactional
+    public void replace(String title, List<VectorDocument> chunks) {
+        jdbc.update("DELETE FROM rag_documents WHERE title = ?", title);
+        for (VectorDocument d : chunks) {
+            jdbc.update("INSERT INTO rag_documents (id, title, content, chunk_index, total_chunks, embedding_model, embedding_json) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?)", d.getId(), title, d.getContent(), d.getMetadata().get("chunkIndex"),
+                    d.getMetadata().get("totalChunks"), d.getEmbeddingModel(), JsonUtils.toJson(d.getEmbedding()));
         }
+        AfterCommit.run(() -> {
+            index.values().removeIf(d -> title.equals(d.getTitle()));
+            chunks.forEach(d -> index.put(d.getId(), d));
+        });
+    }
 
-        List<VectorDocument> ranked = documentIndex.values().stream()
-                .filter(doc -> doc.getEmbedding() != null && doc.getEmbedding().size() == queryVector.size())
-                .map(doc -> {
-                    double similarity = cosineSimilarity(queryVector, doc.getEmbedding());
-                    return VectorDocument.builder()
-                            .id(doc.getId())
-                            .title(doc.getTitle())
-                            .content(doc.getContent())
-                            .embedding(doc.getEmbedding())
-                            .metadata(doc.getMetadata())
-                            .similarityScore(similarity)
-                            .build();
-                })
-                .sorted(Comparator.comparingDouble(VectorDocument::getSimilarityScore).reversed())
-                .limit(topK)
-                .collect(Collectors.toList());
-
-        log.debug("Similarity search found {} results (top score={})",
-                ranked.size(), ranked.isEmpty() ? 0 : ranked.get(0).getSimilarityScore());
-        return ranked;
+    public List<VectorDocument> similaritySearch(String model, List<Double> query, int limit) {
+        return index.values().stream().filter(d -> model.equals(d.getEmbeddingModel()))
+                .map(d -> VectorDocument.builder().id(d.getId()).title(d.getTitle()).content(d.getContent())
+                        .metadata(d.getMetadata()).similarityScore(cosineSimilarity(query, d.getEmbedding())).build())
+                .filter(d -> d.getSimilarityScore() > 0)
+                .sorted(Comparator.comparingDouble(VectorDocument::getSimilarityScore).reversed()).limit(limit).toList();
     }
 
     public int size() {
-        return documentIndex.size();
+        return index.size();
     }
 
-    public void clear() {
-        documentIndex.clear();
-    }
-
-    /**
-     * Computes the Cosine Similarity between two N-dimensional vectors:
-     * cos(θ) = (A · B) / (||A|| * ||B||)
-     */
-    public static double cosineSimilarity(List<Double> vA, List<Double> vB) {
-        if (vA.size() != vB.size()) return 0.0;
-
-        double dotProduct = 0.0;
-        double normA = 0.0;
-        double normB = 0.0;
-
-        for (int i = 0; i < vA.size(); i++) {
-            double a = vA.get(i);
-            double b = vB.get(i);
-            dotProduct += a * b;
-            normA += a * a;
-            normB += b * b;
+    static double cosineSimilarity(List<Double> a, List<Double> b) {
+        if (a.size() != b.size()) return 0;
+        double dot = 0, normA = 0, normB = 0;
+        for (int i = 0; i < a.size(); i++) {
+            dot += a.get(i) * b.get(i);
+            normA += a.get(i) * a.get(i);
+            normB += b.get(i) * b.get(i);
         }
-
-        if (normA == 0.0 || normB == 0.0) return 0.0;
-        return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+        return normA == 0 || normB == 0 ? 0 : dot / Math.sqrt(normA * normB);
     }
 }

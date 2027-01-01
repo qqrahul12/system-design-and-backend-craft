@@ -61,7 +61,7 @@ export const PAGE_CONFIGS: Record<string, PageMetadata> = {
     category: 'CUSTOMER',
     requiredPermissions: [Permissions.BOOK_SEATS, Permissions.ORDER_FNB],
     breadcrumbs: ['CineMind', 'My Wallet', 'CineCash'],
-    description: 'Multi-currency stored value digital wallet with immutable audit ledger transactions.',
+    description: 'Stored-value wallet with a full transaction history.',
   },
   '/split': {
     path: '/split',
@@ -163,15 +163,6 @@ export const PAGE_CONFIGS: Record<string, PageMetadata> = {
     category: 'CUSTOMER',
     breadcrumbs: ['CineMind', 'Sign In'],
     description: 'Enterprise secure credential login and PBAC session authentication.',
-  },
-  '/auth': {
-    path: '/auth',
-    title: 'Persona Verification',
-    subtitle: 'Identity Verification & Role Authentication',
-    icon: '🔑',
-    category: 'CUSTOMER',
-    breadcrumbs: ['CineMind', 'Authentication'],
-    description: 'Identity verification portal and active persona credential management.',
   },
 }
 

@@ -1,109 +1,77 @@
 package com.skills.ai.controller;
 
 import com.skills.ai.auth.AuthService;
+import com.skills.ai.auth.AuthService.UserProfile;
+import com.skills.ai.auth.AuthService.UserRole;
+import com.skills.ai.web.ApiException;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.HttpStatus;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
-/**
- * REST Controller exposing CineMind authentication and demo multi-role switching.
- *
- * <p>Validation rules enforced before any service call:
- * <ul>
- *   <li>POST /login — email must be non-blank and match RFC 5322 format; role, if supplied, must be a known UserRole enum value.</li>
- *   <li>POST /switch-role — role must be non-blank and a known UserRole enum value.</li>
- * </ul>
- */
-@Slf4j
+/** Registration, sign-in and account administration. */
 @RestController
 @RequestMapping("/api/v1/auth")
 @RequiredArgsConstructor
 public class AuthController {
 
-    private static final Pattern EMAIL_PATTERN =
-            Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$");
+    public record LoginRequest(String email, String password) {}
+    public record SwitchRoleRequest(UserRole role) {}
+    public record RegisterRequest(@NotBlank @Size(max = 255) String fullName,
+                                  @NotBlank @Email @Size(max = 255) String email,
+                                  @NotBlank String password) {}
 
-    private final AuthService authService;
+    private final AuthService auth;
 
     @GetMapping("/me")
-    public ResponseEntity<AuthService.UserProfile> getCurrentUser() {
-        return ResponseEntity.ok(authService.getCurrentUser());
+    public UserProfile me() {
+        return auth.getCurrentUser();
+    }
+
+    @GetMapping("/config")
+    public Map<String, Object> config() {
+        return Map.of("demoPersonasEnabled", auth.demoPersonasEnabled());
     }
 
     @GetMapping("/personas")
-    public ResponseEntity<List<AuthService.UserProfile>> getPersonas() {
-        return ResponseEntity.ok(authService.getAvailablePersonas());
-    }
-
-    @PostMapping("/users/batch")
-    public ResponseEntity<Map<String, Object>> batchUpsertUsers(@RequestBody List<AuthService.UserProfile> profiles) {
-        authService.requireRole(AuthService.UserRole.EXECUTIVE_ADMIN, AuthService.UserRole.CINEMA_MANAGER);
-        int count = 0;
-        for (AuthService.UserProfile p : profiles) {
-            authService.upsertUserProfile(p);
-            count++;
-        }
-        return ResponseEntity.ok(Map.of("status", "SUCCESS", "upserted", count));
-    }
-
-    @PostMapping("/switch-role")
-    public ResponseEntity<AuthService.UserProfile> switchRole(@RequestBody Map<String, String> req) {
-        String roleStr = req.getOrDefault("role", "").trim();
-        if (roleStr.isBlank()) {
-            return ResponseEntity.badRequest().build();
-        }
-        try {
-            AuthService.UserRole targetRole = AuthService.UserRole.valueOf(roleStr.toUpperCase());
-            return ResponseEntity.ok(authService.switchRole(targetRole));
-        } catch (IllegalArgumentException e) {
-            log.warn("switchRole: unknown role '{}' rejected with 400", roleStr);
-            return ResponseEntity.badRequest().build();
-        }
+    public List<UserProfile> personas() {
+        return auth.getAvailablePersonas();
     }
 
     @PostMapping("/login")
-    public ResponseEntity<AuthService.UserProfile> login(@RequestBody Map<String, String> req) {
-        String email = req.getOrDefault("email", "").trim().toLowerCase();
-        String password = req.getOrDefault("password", "");
-        String roleStr = req.getOrDefault("role", "").trim();
+    public UserProfile login(@RequestBody LoginRequest request) {
+        return auth.authenticateWithPassword(request.email(), request.password());
+    }
 
-        // 1. Real cryptographic password authentication (Email + Password)
-        if (!email.isBlank() && !password.isBlank()) {
-            if (!EMAIL_PATTERN.matcher(email).matches()) {
-                log.warn("login: rejected — malformed email '{}'", email);
-                return ResponseEntity.badRequest().build();
-            }
-            AuthService.UserProfile authenticatedUser = authService.authenticateWithPassword(email, password);
-            return ResponseEntity.ok(authenticatedUser);
-        }
+    @PostMapping("/register")
+    @ResponseStatus(HttpStatus.CREATED)
+    public UserProfile register(@Valid @RequestBody RegisterRequest request) {
+        return auth.register(request.fullName(), request.email(), request.password());
+    }
 
-        // 2. Demo 1-Click Persona Switcher (for instant demo exploration)
-        if (!roleStr.isBlank()) {
-            try {
-                AuthService.UserRole targetRole = AuthService.UserRole.valueOf(roleStr.toUpperCase());
-                return ResponseEntity.ok(authService.switchRole(targetRole));
-            } catch (IllegalArgumentException e) {
-                log.warn("login: unknown role '{}' rejected with 400", roleStr);
-                return ResponseEntity.badRequest().build();
-            }
-        }
-
-        log.warn("login: rejected — missing credentials");
-        return ResponseEntity.status(401).build();
+    @PostMapping("/switch-role")
+    public UserProfile switchRole(@RequestBody SwitchRoleRequest request) {
+        if (request.role() == null) throw ApiException.badRequest("role is required.");
+        return auth.switchRole(request.role());
     }
 
     @PostMapping("/logout")
-    public ResponseEntity<Map<String, Object>> logout() {
-        AuthService.UserProfile guest = authService.logout();
-        return ResponseEntity.ok(Map.of(
-                "status", "LOGGED_OUT",
-                "message", "Successfully signed out of CineMind session",
-                "currentUser", guest
-        ));
+    public Map<String, Object> logout() {
+        return Map.of("status", "LOGGED_OUT", "currentUser", auth.logout());
+    }
+
+    @PostMapping("/users/batch")
+    @Transactional
+    public Map<String, Object> saveUsers(@RequestBody List<UserProfile> profiles) {
+        auth.requirePermission("MANAGE_RBAC");
+        profiles.forEach(auth::upsertUserProfile);
+        return Map.of("status", "SUCCESS", "upserted", profiles.size());
     }
 }

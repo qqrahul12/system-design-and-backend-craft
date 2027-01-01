@@ -5,7 +5,6 @@ import org.springframework.stereotype.Component;
 
 import java.time.Instant;
 import java.util.Map;
-import java.util.UUID;
 
 /**
  * In-App notification channel persisting user alerts to PostgreSQL and publishing via SSE.
@@ -25,6 +24,7 @@ public class InAppNotificationAdapter implements NotificationChannelAdapter {
     public void dispatch(OutboxEvent event, Map<String, Object> payload) {
         String title = switch (event.eventType()) {
             case "TICKET_ISSUED" -> "Digital Pass Issued (" + event.aggregateId() + ")";
+            case "TICKET_CANCELLED" -> "Reservation Cancelled (" + event.aggregateId() + ")";
             case "SAGA_COMPENSATED" -> "Checkout Rollback Compensated";
             case "WALLET_DEBITED" -> "CineCash Wallet Charged";
             default -> "CineMind Event: " + event.eventType();
@@ -34,7 +34,7 @@ public class InAppNotificationAdapter implements NotificationChannelAdapter {
                 "Event " + event.eventType() + " processed for " + event.aggregateId()));
 
         NotificationMessage msg = new NotificationMessage(
-                "NTF-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(),
+                "NTF-" + event.eventId().substring(4),
                 event.userId(),
                 getChannelName(),
                 title,

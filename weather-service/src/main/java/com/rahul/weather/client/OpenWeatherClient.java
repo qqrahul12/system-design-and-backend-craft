@@ -1,39 +1,43 @@
 package com.rahul.weather.client;
 
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.stereotype.Repository;
+import com.rahul.weather.OpenWeatherConfiguration;
+import org.springframework.stereotype.Component;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 
-@Repository
+@Component
 public class OpenWeatherClient {
 
-    @Value("${open-weather.api-key}")
-    private String apiKey;
+    private final OpenWeatherConfiguration configuration;
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
-    @Value("${open-weather.url}")
-    private String url;
+    public OpenWeatherClient(OpenWeatherConfiguration configuration) {
+        this.configuration = configuration;
+    }
 
     public String getForecast(String city) throws IOException {
-        String endpoint = url + "?q=" + URLEncoder.encode(city, StandardCharsets.UTF_8) + "&appid=" + apiKey + "&units=metric";
-        URL url = new URL(endpoint);
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        connection.setRequestMethod("GET");
-
-        BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream()));
-        StringBuilder response = new StringBuilder();
-        String line;
-
-        while ((line = reader.readLine()) != null) {
-            response.append(line);
+        // The URL carries the API key, so it must never end up in an error message or a log.
+        URI uri = URI.create(configuration.getUrl()
+                + "?q=" + URLEncoder.encode(city, StandardCharsets.UTF_8)
+                + "&appid=" + URLEncoder.encode(configuration.getApiKey(), StandardCharsets.UTF_8)
+                + "&units=metric");
+        HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10)).build();
+        try {
+            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                throw new IOException("OpenWeather returned HTTP " + response.statusCode());
+            }
+            return response.body();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while calling OpenWeather", e);
         }
-        reader.close();
-        return response.toString();
     }
 }

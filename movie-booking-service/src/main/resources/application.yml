@@ -2,18 +2,34 @@ spring:
   application:
     name: movie-booking-service
 
+server:
+  port: 8082
+
+booking:
+  seat-hold:
+    duration: 10m
+    sweep-interval: PT30S # @Scheduled only reads ISO-8601 durations
+  payment:
+    base-url: ${PAYMENT_SERVICE_URL:http://localhost:8081}
+    connect-timeout: 2s
+    read-timeout: 5s
+    # A charge with an unknown outcome is repeated, with the same Idempotency-Key, after this long.
+    retry-pending-after: 1m
+  rate-limit:
+    capacity: 10
+    refill-per-second: 2
+    max-clients: 100000
+    # Comma-separated addresses of reverse proxies whose X-Forwarded-For header may be believed.
+    trusted-proxies: ${TRUSTED_PROXIES:}
+  # Set booking.redisson.address (for example redis://127.0.0.1:6379) to enable reserveShowSeatRedisson.
+
 resilience4j:
   circuitbreaker:
-    configs:
-      default:
-        registerHealthIndicator: true
-        slidingWindowSize: 5
-        minimumNumberOfCalls: 3
-        permittedNumberOfCallsInHalfOpenState: 2
-        automaticTransitionFromOpenToHalfOpenEnabled: true
-        waitDurationInOpenState: 5s
-        failureRateThreshold: 50
-        eventConsumerBufferSize: 10
     instances:
       paymentService:
-        baseConfig: default
+        registerHealthIndicator: true
+        slidingWindowSize: 5
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 2s
+        permittedNumberOfCallsInHalfOpenState: 2

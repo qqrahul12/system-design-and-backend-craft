@@ -3,100 +3,69 @@ package com.skills.service;
 import com.skills.model.Expense;
 import com.skills.model.ExpenseRecord;
 import com.skills.model.Group;
-import com.skills.model.UserExpenseMapping;
+import com.skills.model.User;
 import com.skills.repository.ExpenseRepository;
-import com.skills.repository.GroupRepository;
-import com.skills.repository.UserExpenseMappingRepository;
 import com.skills.repository.UserRepository;
 import com.skills.request.CreateExpenseRequest;
 import com.skills.util.ExpenseType;
-import jakarta.persistence.EntityNotFoundException;
-import org.springframework.beans.factory.annotation.Autowired;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
-import java.util.Optional;
 
 @Service
+@RequiredArgsConstructor
+@Transactional
 public class ExpenseService {
 
-    @Autowired
-    private ExpenseRepository expenseRepository;
+    private final ExpenseRepository expenseRepository;
+    private final UserRepository userRepository;
+    private final GroupService groupService;
 
-    @Autowired
-    private GroupRepository groupRepository;
-
-    @Autowired
-    private UserRepository userRepository;
-
-    @Autowired
-    private UserExpenseMappingRepository userExpenseMappingRepository;
-
-    public Expense addExpense(CreateExpenseRequest expenseRequest) {
-        Expense expense = Expense.from(expenseRequest);
-        if(expenseRequest.expenseType() == ExpenseType.GROUP && expenseRequest.groupId() != null) {
-            Optional<Group> group = groupRepository.findById(expenseRequest.groupId());
-            if(group.isPresent()) {
-                Group expenseGroup = group.get();
-                boolean areValidGroupUsers = expenseRequest.userIds().stream().allMatch(
-                        (userId) -> groupRepository.existsByIdAndUsersId(expenseGroup.getId(), userId)
-                );
-                boolean isValidPayer = groupRepository.existsByIdAndUsersId(
-                        expenseGroup.getId(), expenseRequest.paidBy()
-                );
-                if(areValidGroupUsers && isValidPayer) {
-                    expense.setGroup(group.get());
-                } else {
-                    throw new IllegalArgumentException("User does not belong to the group or is not a valid payer");
-                }
-            } else {
-                throw new EntityNotFoundException("Group not found");
+    /** Stores the expense and all of its shares, or nothing. */
+    public ExpenseRecord addExpense(CreateExpenseRequest request, String callerId) {
+        Group group = null;
+        if (request.expenseType() == ExpenseType.GROUP) {
+            if (request.groupId() == null) {
+                throw badRequest("Group ID is required for group expenses");
             }
-        } else if(expenseRequest.expenseType() == ExpenseType.GROUP) {
-            throw new IllegalArgumentException("Group ID is required for group expenses");
-        } else {
-            boolean areValidUsers = expenseRequest.userIds().stream().allMatch(
-                    (userId) -> userRepository.existsById(userId)
-            );
-            if(!areValidUsers) {
-                throw new IllegalArgumentException("User does not exist");
+            group = groupService.requireMembership(request.groupId(), callerId);
+            if (!group.hasMember(request.paidBy()) || !request.userIds().stream().allMatch(group::hasMember)) {
+                throw badRequest("The payer and all users must belong to the group");
             }
+        } else if (!callerId.equals(request.paidBy()) && !request.userIds().contains(callerId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You can only add expenses you take part in");
+        } else if (!userRepository.existsById(request.paidBy())) {
+            throw badRequest("User does not exist");
         }
-        Expense e = expenseRepository.save(expense);
-        System.out.println("Expense created with ID: " + e.getId());
-
-        // Add user expense mappings
-        expenseRequest.userIds().forEach(userId -> {
-            if (userRepository.existsById(userId)) {
-                UserExpenseMapping userExpenseMapping = new UserExpenseMapping();
-                userExpenseMapping.setUser(userRepository.findById(userId).get());
-                userExpenseMapping.setExpense(e);
-                userExpenseMapping.setPaidBy(expenseRequest.paidBy());
-                userExpenseMapping.setIsPaid(userId.equals(expenseRequest.paidBy()));
-                userExpenseMapping.setShareAmount(e.getAmount() / expenseRequest.userIds().size());
-                userExpenseMappingRepository.save(userExpenseMapping);
-            } else {
-                throw new IllegalArgumentException("User does not exist");
-            }
-        });
-        return e;
+        List<User> participants = request.userIds().stream()
+                .map(id -> userRepository.findById(id).orElseThrow(() -> badRequest("User does not exist")))
+                .toList();
+        return ExpenseRecord.fromExpense(expenseRepository.save(new Expense(
+                request.expenseType(), request.name(), request.amount(), request.paidBy(), group, participants)));
     }
 
-    public List<UserExpenseMapping> findAllByUserId(String userId) {
-        return userExpenseMappingRepository.findAllByUserId(userId);
-    }
-
-    public Expense findById(String id) {
-        return expenseRepository.findById(id).get();
-    }
-
-    public List<ExpenseRecord> findAllByGroupId(String groupId) {
-        Optional<Group> group = groupRepository.findById(groupId);
-        if (group.isPresent()) {
-            List<Expense> expenses = expenseRepository.findAllByGroup(group.get());
-            return expenses.stream().map(ExpenseRecord::fromExpense).toList();
-        } else {
-            throw new EntityNotFoundException("Group not found");
+    @Transactional(readOnly = true)
+    public ExpenseRecord findById(String id, String callerId) {
+        Expense expense = expenseRepository.findById(id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Expense not found"));
+        boolean allowed = expense.involves(callerId) || (expense.getGroup() != null && expense.getGroup().hasMember(callerId));
+        if (!allowed) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You do not take part in this expense");
         }
+        return ExpenseRecord.fromExpense(expense);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ExpenseRecord> findAllByGroupId(String groupId, String callerId) {
+        groupService.requireMembership(groupId, callerId);
+        return expenseRepository.findAllByGroupId(groupId).stream().map(ExpenseRecord::fromExpense).toList();
+    }
+
+    private static ResponseStatusException badRequest(String message) {
+        return new ResponseStatusException(HttpStatus.BAD_REQUEST, message);
     }
 }

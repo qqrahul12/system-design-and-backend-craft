@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, Suspense } from 'react'
+import { useState, useEffect, useCallback, useRef, Suspense } from 'react'
 import { useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import {
@@ -37,54 +37,87 @@ import {
   Volume2,
   Search,
 } from 'lucide-react'
-import { ticketService } from '@/services/ticketService'
-import { authService } from '@/services/authService'
-import { Permissions, rbacPolicyEngine } from '@/services/rbacRegistry'
+import {
+  ApiError,
+  getErrorMessage,
+  notifyAuthChanged,
+  openLiveStream,
+  Permissions,
+  rbacPolicyEngine,
+  SEAT_EVENTS_PATH,
+  ticketService,
+  type GateValidationResult,
+  type Ticket as GatePass,
+} from '@/services'
+import { useAuth } from '@/hooks/useAuth'
+import { AlertBanner } from '@/components/ui/AlertToast'
+import { Modal } from '@/components/ui/Modal'
+import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 
-const API_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
-    : 'http://localhost:8080'
+/** Passes that can no longer be used at the gate */
+const CLOSED_STATUSES = ['CANCELLED', 'REFUNDED', 'EXPIRED', 'VOID']
+const isOpenPass = (t: GatePass) => t.status !== 'CHECKED_IN' && !CLOSED_STATUSES.includes(t.status)
+const passLabel = (t: GatePass) => (t.status === 'CHECKED_IN' ? 'Admitted' : isOpenPass(t) ? 'Valid' : t.status)
 
-interface DigitalTicket {
-  ticketId: string
-  movieTitle: string
-  showTime: string
-  format: string
-  auditorium: string
-  seats: string[]
-  totalPaid: number
-  qrPayload: string
-  hmacSignature: string
-  status: 'ISSUED' | 'CHECKED_IN' | 'EXPIRED'
-  issuedAt: string
-  checkedInAt?: string
+const playScannerBeep = (kind: 'success' | 'failure' | 'arrival') => {
+  if (typeof window === 'undefined') return
+  try {
+    const AudioCtx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    if (kind === 'arrival') {
+      osc.type = 'triangle'
+      osc.frequency.setValueAtTime(587.33, ctx.currentTime)
+      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.1)
+      gain.gain.setValueAtTime(0.08, ctx.currentTime)
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3)
+      osc.start(ctx.currentTime)
+      osc.stop(ctx.currentTime + 0.3)
+    } else if (kind === 'success') {
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(1100, ctx.currentTime)
+      gain.gain.setValueAtTime(0.08, ctx.currentTime)
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12)
+      osc.start(ctx.currentTime)
+      osc.stop(ctx.currentTime + 0.12)
+    } else {
+      osc.type = 'sawtooth'
+      osc.frequency.setValueAtTime(220, ctx.currentTime)
+      gain.gain.setValueAtTime(0.08, ctx.currentTime)
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25)
+      osc.start(ctx.currentTime)
+      osc.stop(ctx.currentTime + 0.25)
+    }
+  } catch {
+    // Sound is optional
+  }
 }
 
 function TicketsContent() {
   const searchParams = useSearchParams()
   const targetId = searchParams.get('id')
 
-  const [tickets, setTickets] = useState<DigitalTicket[]>([])
-  const [selectedTicket, setSelectedTicket] = useState<DigitalTicket | null>(null)
+  const [tickets, setTickets] = useState<GatePass[]>([])
+  const [selectedId, setSelectedId] = useState<string | null>(targetId)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [isCancelling, setIsCancelling] = useState(false)
   const [isValidating, setIsValidating] = useState(false)
   const [isScanningLaser, setIsScanningLaser] = useState(false)
-  const [validationResult, setValidationResult] = useState<{
-    valid: boolean
-    code: string
-    message: string
-    ticket?: any
-  } | null>(null)
+  const [validationResult, setValidationResult] = useState<GateValidationResult | null>(null)
 
   // Interactive Modals & Real-Time Sync
-  const [isAppleWalletOpen, setIsAppleWalletOpen] = useState(false)
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false)
   const [actionNotice, setActionNotice] = useState<string | null>(null)
   const [liveStreamConnected, setLiveStreamConnected] = useState<boolean>(false)
   const [turnstileState, setTurnstileState] = useState<'LOCKED' | 'UNLOCKING' | 'OPEN' | 'DENIED'>('LOCKED')
   const [activeWayfinderStep, setActiveWayfinderStep] = useState<number>(1)
   const [newPassBanner, setNewPassBanner] = useState<string | null>(null)
-  const [currentUser, setCurrentUser] = useState<any>(null)
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
+  const userEmail = currentUser?.email
   const [ticketSearch, setTicketSearch] = useState<string>('')
   const [passFilter, setPassFilter] = useState<'ALL' | 'ACTIVE' | 'ADMITTED'>('ALL')
   const [viewMode, setViewMode] = useState<'PATRON_PASS' | 'GATE_SCANNER'>('PATRON_PASS')
@@ -96,178 +129,128 @@ function TicketsContent() {
     seats: string[]
     auditorium: string
     timestamp: string
-    status: 'GRANTED' | 'DENIED' | 'OVERRIDE'
+    status: 'GRANTED' | 'DENIED'
     note?: string
   }[]>([])
 
-  useEffect(() => {
-    fetchTickets()
-    authService.getCurrentUser()
-      .then((u) => {
-        if (u) {
-          setCurrentUser(u)
-          if (rbacPolicyEngine.hasPermission(u, Permissions.SCAN_GATE_PASS)) {
-            setViewMode('GATE_SCANNER')
-          }
-        }
-      })
-      .catch(() => {})
+  const isStaff = rbacPolicyEngine.hasPermission(currentUser, Permissions.SCAN_GATE_PASS)
+  const effectiveViewMode = isStaff ? viewMode : 'PATRON_PASS'
+  const selectedTicket =
+    tickets.find((t) => t.ticketId.toUpperCase() === selectedId?.toUpperCase()) ?? tickets[0] ?? null
+  const knownTicketIds = useRef<Set<string> | null>(null)
+  const loadSequence = useRef(0)
 
-    let eventSource: EventSource | null = null
+  useEffect(() => {
+    if (isStaff) setViewMode('GATE_SCANNER')
+  }, [isStaff])
+
+  // The gate console lists every pass, the wallet only the caller's own
+  const scope = effectiveViewMode === 'GATE_SCANNER' ? 'all' : undefined
+
+  const fetchTickets = useCallback(async () => {
+    const sequence = ++loadSequence.current
     try {
-      eventSource = new EventSource(`${API_BASE}/api/v1/tickets/seats/stream`)
-      eventSource.onopen = () => setLiveStreamConnected(true)
-      eventSource.addEventListener('seat-update', (e) => {
-        try {
-          const payload = JSON.parse(e.data)
-          if (payload && payload.event === 'TICKET_ISSUED') {
-            fetchTickets()
-            setNewPassBanner(`🎟️ New Gate Pass Issued: ${payload.ticketId || ''} (${payload.movieTitle || 'Movie'})`)
-            playScannerBeep('arrival')
-            setTimeout(() => setNewPassBanner(null), 6000)
-          }
-        } catch {}
-      })
-      eventSource.onerror = () => setLiveStreamConnected(false)
-    } catch {
+      const data = await ticketService.getTickets(scope)
+      if (sequence !== loadSequence.current) return
+      const arrived = knownTicketIds.current && data.find((t) => !knownTicketIds.current?.has(t.ticketId))
+      knownTicketIds.current = new Set(data.map((t) => t.ticketId))
+      setTickets(data)
+      setLoadError(null)
+      if (arrived) {
+        setNewPassBanner(`🎟️ New Gate Pass Issued: ${arrived.ticketId} (${arrived.movieTitle})`)
+        playScannerBeep('arrival')
+      }
+    } catch (err) {
+      // Keep the passes already on screen
+      if (sequence === loadSequence.current) setLoadError(getErrorMessage(err, 'Your passes could not be loaded'))
+    }
+  }, [scope])
+
+  useEffect(() => {
+    knownTicketIds.current = null
+    setTickets([])
+    if (!userEmail) return
+    fetchTickets()
+
+    const eventSource = openLiveStream(SEAT_EVENTS_PATH)
+    eventSource.onopen = () => setLiveStreamConnected(true)
+    eventSource.onerror = () => setLiveStreamConnected(false)
+    eventSource.onresume = fetchTickets
+    eventSource.addEventListener('seat-update', (e: MessageEvent) => {
+      try {
+        if (JSON.parse(e.data)?.event === 'TICKET_ISSUED') fetchTickets()
+      } catch {
+        // Ignore a malformed event
+      }
+    })
+    return () => {
+      eventSource.close()
       setLiveStreamConnected(false)
     }
+  }, [userEmail, fetchTickets])
 
-    return () => {
-      if (eventSource) eventSource.close()
-    }
-  }, [])
+  useEffect(() => {
+    if (!newPassBanner) return
+    const timer = setTimeout(() => setNewPassBanner(null), 6000)
+    return () => clearTimeout(timer)
+  }, [newPassBanner])
 
-  const fetchTickets = async () => {
-    try {
-      const data: any = await ticketService.getTickets()
-      if (data) {
-        setTickets(data)
+  const logScan = (entry: Omit<(typeof admissionsLog)[number], 'id' | 'timestamp'>) =>
+    setAdmissionsLog((prev) => [
+      {
+        ...entry,
+        id: 'LOG-' + Date.now(),
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      },
+      ...prev.slice(0, 19),
+    ])
 
-        if (targetId) {
-          const match = data.find((t: DigitalTicket) => t.ticketId.toUpperCase() === targetId.toUpperCase())
-          if (match) {
-            setSelectedTicket(match)
-            return
-          }
-        }
-        if (data.length > 0 && !selectedTicket) {
-          setSelectedTicket(data[0])
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to fetch tickets:', e)
-    }
-  }
-
-  const playScannerBeep = (kind: 'success' | 'failure' | 'arrival') => {
-    if (typeof window === 'undefined') return
-    try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
-      if (!AudioCtx) return
-      const ctx = new AudioCtx()
-      const osc = ctx.createOscillator()
-      const gain = ctx.createGain()
-      osc.connect(gain)
-      gain.connect(ctx.destination)
-      if (kind === 'arrival') {
-        osc.type = 'triangle'
-        osc.frequency.setValueAtTime(587.33, ctx.currentTime)
-        osc.frequency.setValueAtTime(880, ctx.currentTime + 0.1)
-        gain.gain.setValueAtTime(0.08, ctx.currentTime)
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3)
-        osc.start(ctx.currentTime)
-        osc.stop(ctx.currentTime + 0.3)
-      } else if (kind === 'success') {
-        osc.type = 'sine'
-        osc.frequency.setValueAtTime(1100, ctx.currentTime)
-        gain.gain.setValueAtTime(0.08, ctx.currentTime)
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12)
-        osc.start(ctx.currentTime)
-        osc.stop(ctx.currentTime + 0.12)
-      } else {
-        osc.type = 'sawtooth'
-        osc.frequency.setValueAtTime(220, ctx.currentTime)
-        gain.gain.setValueAtTime(0.08, ctx.currentTime)
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25)
-        osc.start(ctx.currentTime)
-        osc.stop(ctx.currentTime + 0.25)
-      }
-    } catch {}
-  }
-
-  const executeScan = async (ticketIdToScan: string, qrPayloadToScan?: string) => {
-    const id = ticketIdToScan.trim()
-    if (!id || isValidating) return
+  const executeScan = async (scanned: string) => {
+    const code = scanned.trim()
+    if (!code || isValidating) return
     setIsValidating(true)
     setIsScanningLaser(true)
     setValidationResult(null)
     setTurnstileState('UNLOCKING')
 
-    await new Promise((r) => setTimeout(r, 650))
+    // A pass code is the ticket ID, a dot and the signature. The ID alone does not admit anybody.
+    const id = code.split('.')[0]
+    const matched = tickets.find((t) => t.ticketId.toUpperCase() === id.toUpperCase())
 
     try {
-      const matched = tickets.find((t) => t.ticketId.toUpperCase() === id.toUpperCase())
-      const token = qrPayloadToScan || matched?.qrPayload || id
-
-      const result: any = await ticketService.validateTicket(id, token)
-
-      if (result) {
-        setValidationResult(result)
-        const isGranted = result.valid
-        const isAlreadyCheckedIn = result.code === 'ALREADY_CHECKED_IN'
-
-        playScannerBeep(isGranted ? 'success' : isAlreadyCheckedIn ? 'arrival' : 'failure')
-        setTurnstileState(isGranted ? 'OPEN' : 'DENIED')
-
-        const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-        setAdmissionsLog((prev) => [
-          {
-            id: 'LOG-' + Date.now(),
-            ticketId: id,
-            movieTitle: result.ticket?.movieTitle || matched?.movieTitle || 'Admission Pass',
-            seats: result.ticket?.seats || matched?.seats || ['General'],
-            auditorium: result.ticket?.auditorium || matched?.auditorium || 'Assigned Screen',
-            timestamp: nowStr,
-            status: isGranted ? 'GRANTED' : 'DENIED',
-            note: result.message,
-          },
-          ...prev.slice(0, 19),
-        ])
-
-        if (isGranted) {
-          setTimeout(() => setTurnstileState('LOCKED'), 5000)
-        }
-        if (result.ticket) {
-          setSelectedTicket(result.ticket)
-          setTickets((prev) =>
-            prev.map((t) => (t.ticketId === result.ticket.ticketId ? result.ticket : t))
-          )
-        }
+      const result = await ticketService.validateTicket(id, code)
+      const ticket = result.ticket ?? matched
+      setValidationResult(result)
+      playScannerBeep(result.valid ? 'success' : result.code === 'ALREADY_CHECKED_IN' ? 'arrival' : 'failure')
+      setTurnstileState(result.valid ? 'OPEN' : 'DENIED')
+      if (result.valid) setTimeout(() => setTurnstileState('LOCKED'), 5000)
+      logScan({
+        ticketId: id,
+        movieTitle: ticket?.movieTitle ?? 'Unknown pass',
+        seats: ticket?.seats ?? [],
+        auditorium: ticket?.auditorium ?? '',
+        status: result.valid ? 'GRANTED' : 'DENIED',
+        note: result.message,
+      })
+      if (result.ticket) {
+        const updated = result.ticket
+        setSelectedId(updated.ticketId)
+        setTickets((prev) => prev.map((t) => (t.ticketId === updated.ticketId ? updated : t)))
       }
-    } catch (err: any) {
+    } catch (err) {
+      const message = getErrorMessage(err, 'Verification failed. Check network or gate permissions.')
+      const code = err instanceof ApiError && err.status === 409 ? 'ALREADY_CHECKED_IN' : 'NOT_VERIFIED'
       playScannerBeep('failure')
       setTurnstileState('DENIED')
-      const msg = err.message || 'Verification failed. Check network or gate permissions.'
-      setValidationResult({
-        valid: false,
-        code: 'NETWORK_ERROR',
-        message: msg,
+      setValidationResult({ valid: false, code, message })
+      logScan({
+        ticketId: id,
+        movieTitle: matched?.movieTitle ?? 'Not verified',
+        seats: matched?.seats ?? [],
+        auditorium: matched?.auditorium ?? '',
+        status: 'DENIED',
+        note: message,
       })
-      const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-      setAdmissionsLog((prev) => [
-        {
-          id: 'LOG-' + Date.now(),
-          ticketId: id,
-          movieTitle: 'Scan Exception',
-          seats: [],
-          auditorium: 'Gate Scanner',
-          timestamp: nowStr,
-          status: 'DENIED',
-          note: msg,
-        },
-        ...prev.slice(0, 19),
-      ])
     } finally {
       setIsScanningLaser(false)
       setIsValidating(false)
@@ -275,39 +258,7 @@ function TicketsContent() {
   }
 
   const validateAtGate = () => {
-    if (!selectedTicket) return
-    executeScan(selectedTicket.ticketId, selectedTicket.qrPayload)
-  }
-
-  const handleSupervisorOverride = (ticketId: string) => {
-    setTurnstileState('OPEN')
-    playScannerBeep('success')
-    showNotice(`Turnstile unlocked: Discretionary Supervisor Override granted for ${ticketId}`)
-    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-    setAdmissionsLog((prev) => [
-      {
-        id: 'LOG-' + Date.now(),
-        ticketId: ticketId,
-        movieTitle: selectedTicket?.movieTitle || 'Staff Override',
-        seats: selectedTicket?.seats || [],
-        auditorium: selectedTicket?.auditorium || 'Assigned Screen',
-        timestamp: nowStr,
-        status: 'OVERRIDE',
-        note: `Admitted under supervisor discretion by ${currentUser?.fullName || 'Usher'}`,
-      },
-      ...prev.slice(0, 19),
-    ])
-    setTimeout(() => setTurnstileState('LOCKED'), 6000)
-  }
-
-  const handleManualUnlock = (durationSec = 10) => {
-    setTurnstileState('OPEN')
-    playScannerBeep('success')
-    showNotice(`Turnstile barrier released for ${durationSec} seconds`)
-    setTimeout(() => {
-      setTurnstileState('LOCKED')
-      showNotice('Turnstile barrier re-engaged (LOCKED)')
-    }, durationSec * 1000)
+    if (selectedTicket?.qrPayload) executeScan(selectedTicket.qrPayload)
   }
 
   const handleCancelTicket = async () => {
@@ -316,17 +267,21 @@ function TicketsContent() {
       return
     }
 
+    setIsCancelling(true)
     try {
-      await ticketService.cancelTicket(selectedTicket.ticketId)
-      showNotice(`Refunded $${selectedTicket.totalPaid.toFixed(2)} to original payment method.`)
-      const remaining = tickets.filter((t) => t.ticketId !== selectedTicket.ticketId)
-      setTickets(remaining)
-      setSelectedTicket(remaining.length > 0 ? remaining[0] : null)
-    } catch {
-      showNotice('Reservation cancelled.')
-      const remaining = tickets.filter((t) => t.ticketId !== selectedTicket.ticketId)
-      setTickets(remaining)
-      setSelectedTicket(remaining.length > 0 ? remaining[0] : null)
+      const result = await ticketService.cancelTicket(selectedTicket.ticketId)
+      if (!result.success) {
+        setLoadError(result.message)
+        return
+      }
+      showNotice(`Refunded $${result.refundedAmount.toFixed(2)} to ${result.refundMethod}.`)
+      setSelectedId(null)
+      notifyAuthChanged()
+      await fetchTickets()
+    } catch (err) {
+      setLoadError(getErrorMessage(err, 'The pass could not be cancelled'))
+    } finally {
+      setIsCancelling(false)
     }
   }
 
@@ -335,12 +290,15 @@ function TicketsContent() {
     setTimeout(() => setActionNotice(null), 3500)
   }
 
-  const isStaff = Boolean(
-    currentUser &&
-    currentUser.isAuthenticated &&
-    rbacPolicyEngine.hasPermission(currentUser, Permissions.SCAN_GATE_PASS)
-  )
-  const effectiveViewMode = isStaff ? viewMode : 'PATRON_PASS'
+  if (!currentUser && !isLoadingAuth) {
+    return (
+      <RbacAccessShield
+        title="Sign In to View Your Passes"
+        currentUser={null}
+        description="Your gate passes are tied to your account. Sign in to see them."
+      />
+    )
+  }
 
   return (
     <div className="mx-auto max-w-5xl space-y-8 pb-16">
@@ -353,14 +311,14 @@ function TicketsContent() {
       )}
 
       {/* Staff Gate Attendant Mode Banner */}
-      {rbacPolicyEngine.hasPermission(currentUser, Permissions.OVERRIDE_TURNSTILE) && (
+      {isStaff && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-2.5 rounded-2xl border border-indigo-500/40 bg-indigo-950/30 text-xs text-indigo-200">
           <div className="flex items-center gap-2 font-semibold">
             <ShieldCheck className="h-4 w-4 text-indigo-400" />
             <span>Staff Gate Attendant Mode: <strong>{currentUser?.fullName || currentUser?.name || 'Floor Usher'}</strong> ({currentUser?.roleDisplayName || 'Auditorium Usher'})</span>
           </div>
           <span className="font-mono text-[11px] text-indigo-300 bg-indigo-900/50 px-2 py-0.5 rounded border border-indigo-700/50 self-start sm:self-auto">
-            Optical Laser Turnstile Unit 01 Active
+            Gate Validation Enabled
           </span>
         </div>
       )}
@@ -394,7 +352,7 @@ function TicketsContent() {
             </span>
           </div>
           <p className="mt-1.5 text-sm text-[#888]">
-            Your cryptographic mobile admissions, live gate check-in status, Apple Wallet integration, and in-theater F&B delivery.
+            Your signed mobile admissions, live gate check-in status, and in-theater F&B delivery.
           </p>
         </div>
 
@@ -414,6 +372,8 @@ function TicketsContent() {
           </button>
         </div>
       </div>
+
+      {loadError && <AlertBanner type="error" title="Passes" message={loadError} />}
 
       {/* Real-time Pass Arrival Toast Banner */}
       {newPassBanner && (
@@ -490,7 +450,7 @@ function TicketsContent() {
                 </p>
               </div>
 
-              {/* Hardware Barrier Controls & Manual Release */}
+              {/* Result of the last scan */}
               <div className="flex items-center gap-3">
                 <div className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-mono font-bold ${
                   turnstileState === 'OPEN'
@@ -508,14 +468,6 @@ function TicketsContent() {
                   }`} />
                   <span>{turnstileState === 'OPEN' ? 'BARRIER ROTATING' : turnstileState === 'DENIED' ? 'BARRIER LOCKED' : 'BARRIER ARMED'}</span>
                 </div>
-
-                <button
-                  onClick={() => handleManualUnlock(10)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-500/40 bg-amber-950/30 text-amber-300 hover:bg-amber-900/40 text-xs font-semibold transition active:scale-95"
-                >
-                  <Unlock className="h-3.5 w-3.5" />
-                  <span>Manual Release (10s)</span>
-                </button>
               </div>
             </div>
 
@@ -530,7 +482,7 @@ function TicketsContent() {
               <div className="p-3.5 rounded-2xl bg-zinc-900/70 border border-zinc-800">
                 <span className="text-[10px] text-zinc-500 uppercase tracking-wider block font-semibold">Awaiting Check-in</span>
                 <span className="text-xl font-black text-purple-400 font-mono mt-0.5 block">
-                  {tickets.filter((t) => t.status !== 'CHECKED_IN').length} Passes
+                  {tickets.filter(isOpenPass).length} Passes
                 </span>
               </div>
               <div className="p-3.5 rounded-2xl bg-zinc-900/70 border border-zinc-800">
@@ -577,9 +529,10 @@ function TicketsContent() {
                 >
                   <input
                     type="text"
+                    aria-label="Pass code"
                     value={manualTicketInput}
                     onChange={(e) => setManualTicketInput(e.target.value)}
-                    placeholder="Scan barcode or enter Ticket ID (e.g. TKT-...)"
+                    placeholder="Scan or paste the pass code from the patron's QR"
                     className="flex-1 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-sm text-white placeholder-zinc-500 font-mono focus:border-emerald-500 focus:outline-none"
                   />
                   <button
@@ -600,7 +553,7 @@ function TicketsContent() {
                 <div className="space-y-2 pt-1 border-t border-zinc-800/80">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-semibold text-zinc-400">
-                      Arriving Patron Queue (1-Tap Fast Verify)
+                      Recent Passes (tap for details)
                     </span>
                     <span className="text-[10px] text-zinc-500 font-mono">
                       {tickets.length} available
@@ -611,8 +564,8 @@ function TicketsContent() {
                     {tickets.slice(0, 10).map((t) => (
                       <button
                         key={t.ticketId}
-                        onClick={() => executeScan(t.ticketId, t.qrPayload)}
-                        disabled={isValidating}
+                        onClick={() => setSelectedId(t.ticketId)}
+                        aria-pressed={selectedTicket?.ticketId === t.ticketId}
                         className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-mono border transition active:scale-95 ${
                           t.status === 'CHECKED_IN'
                             ? 'bg-zinc-900/60 border-zinc-800 text-zinc-500 hover:border-zinc-700'
@@ -725,18 +678,7 @@ function TicketsContent() {
                           <p className="text-zinc-200 leading-relaxed font-mono">
                             {validationResult.message}
                           </p>
-                          <p className="text-[11px] text-zinc-400">
-                            If the patron stepped outside momentarily for concessions or restrooms, use the supervisor override below to re-admit them.
-                          </p>
                         </div>
-
-                        <button
-                          onClick={() => handleSupervisorOverride(validationResult.ticket?.ticketId || selectedTicket?.ticketId || 'TKT')}
-                          className="w-full py-3 px-4 rounded-xl font-bold text-xs text-white bg-amber-600 hover:bg-amber-500 transition shadow-lg shadow-amber-600/20 active:scale-95 flex items-center justify-center gap-2"
-                        >
-                          <KeyRound className="h-4 w-4" />
-                          <span>Grant Usher Discretionary Re-Admission Override</span>
-                        </button>
                       </div>
                     ) : (
                       /* ACCESS DENIED */
@@ -778,7 +720,7 @@ function TicketsContent() {
                         Turnstile Scanner Armed & Ready
                       </h4>
                       <p className="text-xs text-zinc-500 mt-1 max-w-sm mx-auto">
-                        Scan the patron&apos;s mobile barcode or select a pass from the Arriving Patron Queue to disengage the gate barrier.
+                        Scan the patron&apos;s pass code to check it and admit them.
                       </p>
                     </div>
                   </div>
@@ -809,8 +751,6 @@ function TicketsContent() {
                         className={`p-3 rounded-xl border text-xs space-y-1 transition ${
                           log.status === 'GRANTED'
                             ? 'bg-emerald-950/20 border-emerald-500/30'
-                            : log.status === 'OVERRIDE'
-                            ? 'bg-amber-950/20 border-amber-500/30'
                             : 'bg-rose-950/20 border-rose-500/30'
                         }`}
                       >
@@ -827,8 +767,6 @@ function TicketsContent() {
                           <span className={`px-2 py-0.5 rounded font-mono font-bold uppercase ${
                             log.status === 'GRANTED'
                               ? 'bg-emerald-500/20 text-emerald-400'
-                              : log.status === 'OVERRIDE'
-                              ? 'bg-amber-500/20 text-amber-400'
                               : 'bg-rose-500/20 text-rose-400'
                           }`}>
                             {log.status}
@@ -884,7 +822,7 @@ function TicketsContent() {
                         selectedTicket.status === 'CHECKED_IN' ? 'bg-emerald-400 animate-ping' : 'bg-purple-400'
                       }`}
                     />
-                    {selectedTicket.status === 'CHECKED_IN' ? 'Admitted at Gate' : 'Active Pass (Valid)'}
+                    {selectedTicket.status === 'CHECKED_IN' ? 'Admitted at Gate' : isOpenPass(selectedTicket) ? 'Active Pass (Valid)' : selectedTicket.status}
                   </span>
                 </div>
 
@@ -907,6 +845,7 @@ function TicketsContent() {
                   <div>
                     <p className="text-[10px] uppercase font-semibold text-[#666]">Showtime</p>
                     <p className="text-sm font-bold text-white mt-0.5">{selectedTicket.showTime}</p>
+                    {selectedTicket.showDate && <p className="text-[10px] text-zinc-500">{selectedTicket.showDate}</p>}
                   </div>
                   <div className="border-x border-[#222]">
                     <p className="text-[10px] uppercase font-semibold text-[#666]">Seats</p>
@@ -936,10 +875,10 @@ function TicketsContent() {
                       {selectedTicket.ticketId}
                     </p>
                     <p className="text-[10px] text-[#666] font-mono max-w-xs break-all">
-                      HMAC: {selectedTicket.hmacSignature.substring(0, 32)}...
+                      {selectedTicket.qrPayload ? `Pass code: ${selectedTicket.qrPayload}` : 'The pass code is only shown to its owner'}
                     </p>
                     <div className="flex items-center gap-1.5 text-[10px] text-emerald-400 pt-1">
-                      <ShieldCheck className="h-3.5 w-3.5" /> Hardware Gate Cryptography Validated
+                      <ShieldCheck className="h-3.5 w-3.5" /> Signed by CineMind
                     </div>
                   </div>
 
@@ -954,15 +893,7 @@ function TicketsContent() {
               </div>
 
               {/* Real User Utility Actions */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-                <button
-                  onClick={() => setIsAppleWalletOpen(true)}
-                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-zinc-900 border border-zinc-800 text-zinc-300 hover:text-white hover:border-zinc-700 transition active:scale-95 text-xs font-semibold gap-1.5"
-                >
-                  <Smartphone className="h-4 w-4 text-purple-400" />
-                  <span>Apple Wallet</span>
-                </button>
-
+              <div className="grid grid-cols-3 gap-2 pt-1">
                 <button
                   onClick={() => setIsPrintModalOpen(true)}
                   className="flex flex-col items-center justify-center p-3 rounded-2xl bg-zinc-900 border border-zinc-800 text-zinc-300 hover:text-white hover:border-zinc-700 transition active:scale-95 text-xs font-semibold gap-1.5"
@@ -981,7 +912,8 @@ function TicketsContent() {
 
                 <button
                   onClick={handleCancelTicket}
-                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-zinc-900 border border-zinc-800 text-rose-400 hover:text-rose-300 hover:border-rose-500/40 transition active:scale-95 text-xs font-semibold gap-1.5"
+                  disabled={isCancelling || !isOpenPass(selectedTicket)}
+                  className="flex flex-col items-center justify-center p-3 rounded-2xl bg-zinc-900 border border-zinc-800 text-rose-400 hover:text-rose-300 hover:border-rose-500/40 transition active:scale-95 text-xs font-semibold gap-1.5 disabled:opacity-40"
                 >
                   <Trash2 className="h-4 w-4 text-rose-400" />
                   <span>Cancel Pass</span>
@@ -1064,7 +996,7 @@ function TicketsContent() {
           ) : (
             <div className="rounded-3xl border border-[#222] bg-[#121212] p-12 text-center text-[#666] space-y-3">
               <Ticket className="h-10 w-10 mx-auto text-[#444]" />
-              <p className="text-sm text-zinc-400">No tickets currently selected</p>
+              <p className="text-sm text-zinc-400">{loadError ? 'Your passes could not be loaded' : 'You have no passes yet'}</p>
               <Link
                 href="/booking"
                 className="inline-flex items-center gap-2 rounded-xl bg-purple-600 px-4 py-2 text-xs font-bold text-white hover:bg-purple-500"
@@ -1093,7 +1025,7 @@ function TicketsContent() {
               </div>
 
               <p className="text-xs text-[#888] leading-relaxed">
-                Simulates the optical gate turnstile scanning the ticket&apos;s cryptographic token. Prevents gate fraud and duplicate admissions.
+                Checks the selected pass on the server and marks it as admitted. Prevents gate fraud and duplicate admissions.
               </p>
 
               {/* Turnstile Visual Mechanism Status */}
@@ -1152,7 +1084,7 @@ function TicketsContent() {
 
               <button
                 onClick={validateAtGate}
-                disabled={isValidating || !selectedTicket}
+                disabled={isValidating || !selectedTicket?.qrPayload}
                 className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl font-bold text-xs text-white bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 disabled:opacity-50 transition-all shadow-lg shadow-purple-600/20 active:scale-95"
               >
                 {isValidating ? (
@@ -1161,7 +1093,7 @@ function TicketsContent() {
                   </>
                 ) : (
                   <>
-                    <Scan className="h-4 w-4" /> Simulate Optical Gate Scan
+                    <Scan className="h-4 w-4" /> Validate Selected Pass
                   </>
                 )}
               </button>
@@ -1184,7 +1116,7 @@ function TicketsContent() {
                       )}
                       <span>{validationResult.code}</span>
                     </div>
-                    <span className="text-[10px] font-mono">Gate 2 Admitted</span>
+                    <span className="text-[10px] font-mono">{validationResult.valid ? 'Admitted' : 'Not admitted'}</span>
                   </div>
                   <p className="text-[11px] leading-relaxed text-zinc-300">{validationResult.message}</p>
                 </div>
@@ -1248,6 +1180,7 @@ function TicketsContent() {
 
               <input
                 type="text"
+                aria-label="Search passes"
                 value={ticketSearch}
                 onChange={(e) => setTicketSearch(e.target.value)}
                 placeholder="Search passes by title or ID..."
@@ -1258,7 +1191,7 @@ function TicketsContent() {
             <div className="space-y-2">
               {tickets
                 .filter((t) => {
-                  if (passFilter === 'ACTIVE' && t.status === 'CHECKED_IN') return false
+                  if (passFilter === 'ACTIVE' && !isOpenPass(t)) return false
                   if (passFilter === 'ADMITTED' && t.status !== 'CHECKED_IN') return false
                   if (ticketSearch.trim()) {
                     const q = ticketSearch.toLowerCase()
@@ -1274,7 +1207,7 @@ function TicketsContent() {
                 <button
                   key={t.ticketId}
                   onClick={() => {
-                    setSelectedTicket(t)
+                    setSelectedId(t.ticketId)
                     setValidationResult(null)
                   }}
                   className={`w-full text-left p-3.5 rounded-xl border transition-all ${
@@ -1296,7 +1229,7 @@ function TicketsContent() {
                           : 'bg-purple-500/10 text-purple-300'
                       }`}
                     >
-                      {t.status === 'CHECKED_IN' ? 'Admitted' : 'Valid'}
+                      {passLabel(t)}
                     </span>
                   </div>
                 </button>
@@ -1307,70 +1240,17 @@ function TicketsContent() {
       </div>
       )}
 
-      {/* Apple / Google Wallet Modal Preview */}
-      {isAppleWalletOpen && selectedTicket && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-          <div className="relative w-full max-w-sm rounded-3xl bg-zinc-900 border border-zinc-700 p-6 shadow-2xl space-y-6 text-white text-center">
-            <button
-              onClick={() => setIsAppleWalletOpen(false)}
-              className="absolute top-4 right-4 rounded-full p-1 text-zinc-400 hover:bg-zinc-800"
-            >
-              <X className="h-5 w-5" />
-            </button>
-
-            <div className="flex items-center justify-center gap-2 text-purple-400 font-bold text-sm">
-              <Smartphone className="h-5 w-5" />
-              <span>Apple Wallet Pass Ready</span>
-            </div>
-
-            {/* Wallet Pass Mock */}
-            <div className="rounded-2xl bg-gradient-to-br from-zinc-800 via-zinc-900 to-black p-5 border border-zinc-700 space-y-4 shadow-xl text-left">
-              <div className="flex justify-between items-center text-xs text-zinc-400 border-b border-zinc-800 pb-2">
-                <span>CINEMIND VIP PASS</span>
-                <span className="font-mono text-purple-400">{selectedTicket.format}</span>
-              </div>
-              <div>
-                <h3 className="text-xl font-black text-white">{selectedTicket.movieTitle}</h3>
-                <p className="text-xs text-zinc-400">{selectedTicket.auditorium}</p>
-              </div>
-              <div className="flex justify-between text-xs bg-zinc-950/80 p-3 rounded-xl border border-zinc-800">
-                <div>
-                  <span className="text-[10px] text-zinc-500 block">TIME</span>
-                  <span className="font-bold text-white">{selectedTicket.showTime}</span>
-                </div>
-                <div>
-                  <span className="text-[10px] text-zinc-500 block">SEATS</span>
-                  <span className="font-bold text-purple-400">{selectedTicket.seats.join(', ')}</span>
-                </div>
-                <div>
-                  <span className="text-[10px] text-zinc-500 block">GATE</span>
-                  <span className="font-bold text-emerald-400">Gate #2</span>
-                </div>
-              </div>
-              <div className="flex justify-center pt-2">
-                <QrCode className="h-20 w-20 text-white" />
-              </div>
-            </div>
-
-            <button
-              onClick={() => {
-                setIsAppleWalletOpen(false)
-                showNotice('Added pass to Apple Wallet successfully!')
-              }}
-              className="w-full py-3 rounded-xl bg-white text-black font-bold text-xs hover:bg-zinc-200 transition shadow"
-            >
-              Add to Apple Wallet
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Printable Pass Modal */}
       {isPrintModalOpen && selectedTicket && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4">
-          <div className="relative w-full max-w-lg rounded-2xl bg-white text-black p-8 shadow-2xl space-y-6">
+        <Modal
+          label="Printable pass"
+          onClose={() => setIsPrintModalOpen(false)}
+          overlayClassName="bg-black/80 backdrop-blur-md"
+          className="relative w-full max-w-lg rounded-2xl bg-white text-black p-8 shadow-2xl space-y-6"
+        >
             <button
               onClick={() => setIsPrintModalOpen(false)}
+              aria-label="Close"
               className="absolute top-4 right-4 rounded-full p-1 text-zinc-600 hover:bg-zinc-200"
             >
               <X className="h-5 w-5" />
@@ -1388,7 +1268,9 @@ function TicketsContent() {
               </div>
               <div className="flex justify-between">
                 <span className="font-semibold text-zinc-600">Showtime & Format:</span>
-                <span className="font-bold">{selectedTicket.showTime} • {selectedTicket.format}</span>
+                <span className="font-bold">
+                  {[selectedTicket.showDate, selectedTicket.showTime, selectedTicket.format].filter(Boolean).join(' • ')}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="font-semibold text-zinc-600">Auditorium & Seats:</span>
@@ -1422,8 +1304,7 @@ function TicketsContent() {
                 Close
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   )

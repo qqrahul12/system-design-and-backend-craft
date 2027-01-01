@@ -15,67 +15,49 @@ import {
   ChevronDown,
   Key,
 } from 'lucide-react'
-import { authService, walletService } from '@/services'
+import { walletService } from '@/services'
+import { useAuth } from '@/hooks/useAuth'
 import { rbacPolicyEngine, Permissions } from '@/services/rbacRegistry'
+import { formatCurrency } from '@/services/walletService'
 import { getPageMetadata } from '@/config'
 import { NotificationBell } from './NotificationBell'
 
-const API_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
-    : 'http://localhost:8080'
-
 export default function Header() {
   const pathname = usePathname()
-  const [currentUser, setCurrentUser] = useState<any>(null)
-  const [walletBalance, setWalletBalance] = useState<number>(0)
+  const { user: currentUser } = useAuth()
+  const [walletBalance, setWalletBalance] = useState<number | null>(null)
   const [isMenuOpen, setIsMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
 
   const isAuthenticated = Boolean(
     currentUser &&
-    currentUser.isAuthenticated &&
     pathname !== '/logout'
   )
 
-  const fetchAuth = async () => {
-    if (pathname === '/logout') {
-      setCurrentUser(null)
-      setWalletBalance(0)
-      return
+  useEffect(() => {
+    setWalletBalance(null)
+    if (!currentUser) return
+    let isCurrent = true
+    walletService
+      .getWalletSummary()
+      .then((w) => {
+        if (isCurrent) setWalletBalance(w.balance)
+      })
+      .catch(() => {
+        // The balance shows as unknown
+      })
+    return () => {
+      isCurrent = false
     }
-    try {
-      const u = await authService.getCurrentUser()
-      if (u && u.isAuthenticated) {
-        setCurrentUser(u)
-        const w = await walletService.getWalletSummary().catch(() => null)
-        setWalletBalance(w?.balance || 0)
-      } else {
-        setCurrentUser(null)
-        setWalletBalance(0)
-      }
-    } catch {
-      setCurrentUser(null)
-      setWalletBalance(0)
-    }
-  }
+  }, [currentUser])
 
   useEffect(() => {
     // Sync browser tab title dynamically with active route icon & name
-    if (typeof document !== 'undefined') {
-      const meta = getPageMetadata(pathname)
-      document.title = `${meta.icon} ${meta.title} | CineMind AI`
-    }
+    const meta = getPageMetadata(pathname)
+    document.title = `${meta.icon} ${meta.title} | CineMind AI`
+  }, [pathname])
 
-    fetchAuth()
-
-    const handleAuthChange = () => {
-      fetchAuth()
-    }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('cinemind-auth-changed', handleAuthChange)
-    }
-
+  useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setIsMenuOpen(false)
@@ -83,12 +65,9 @@ export default function Header() {
     }
     document.addEventListener('mousedown', handleClickOutside)
     return () => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('cinemind-auth-changed', handleAuthChange)
-      }
       document.removeEventListener('mousedown', handleClickOutside)
     }
-  }, [pathname])
+  }, [])
 
   const pageInfo = getPageMetadata(pathname)
 
@@ -140,6 +119,8 @@ export default function Header() {
         {isAuthenticated ? (
           <div className="relative" ref={menuRef}>
             <button
+              aria-label="Account menu"
+              aria-expanded={isMenuOpen}
               onClick={() => setIsMenuOpen((prev) => !prev)}
               className="flex items-center gap-2.5 p-1.5 pl-2.5 rounded-full bg-[#161616] hover:bg-[#202020] border border-[#282828] hover:border-purple-500/50 transition group shadow-sm"
             >
@@ -191,7 +172,7 @@ export default function Header() {
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-mono font-bold text-emerald-400">
-                        ${walletBalance.toFixed(2)}
+                        {walletBalance === null ? '—' : formatCurrency(walletBalance)}
                       </span>
                       <Link
                         href="/wallet"
@@ -247,7 +228,7 @@ export default function Header() {
                     className="flex items-center gap-2.5 px-3 py-2 rounded-xl text-[#ccc] hover:bg-[#1e1e1e] hover:text-white transition"
                   >
                     <Key className="h-4 w-4 text-indigo-400" />
-                    <span>Switch Account / Persona</span>
+                    <span>Switch Account</span>
                   </Link>
                 </div>
 

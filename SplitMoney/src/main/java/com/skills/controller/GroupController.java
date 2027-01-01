@@ -1,108 +1,56 @@
 package com.skills.controller;
 
+import com.skills.config.SessionAuth;
 import com.skills.model.GroupRecord;
 import com.skills.request.CreateGroupRequest;
 import com.skills.request.JoinGroupRequest;
 import com.skills.service.GroupService;
-import org.springframework.beans.factory.annotation.Autowired;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.lang.NonNull;
-import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.*;
 
-import jakarta.servlet.http.HttpSession;
-import com.skills.model.UserRecord;
-import java.util.ArrayList;
 import java.util.List;
 
-// Allow CORS from your frontend
-@Controller
+@RestController
 @RequestMapping("/groups")
-@CrossOrigin(origins = "http://localhost:3000")
+@RequiredArgsConstructor
 public class GroupController {
 
-    @Autowired
     private final GroupService groupService;
 
-    public GroupController(GroupService groupService) {
-        this.groupService = groupService;
+    /** All groups; those the caller is not in come without members and join code. */
+    @GetMapping
+    public List<GroupRecord> findAll(@SessionAttribute(SessionAuth.USER_ID) String callerId) {
+        return groupService.findAll(callerId);
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<GroupRecord> findById(@NonNull @PathVariable String id) {
-        GroupRecord group = groupService.findById(id);
-        if (group == null) {
-            return new ResponseEntity<>(HttpStatus.NOT_FOUND);
-        }
-        return new ResponseEntity<>(group, HttpStatus.OK);
-    }
-
-    @GetMapping
-    public ResponseEntity<Iterable<GroupRecord>> findAll(HttpSession session) {
-        Iterable<GroupRecord> groups = groupService.findAll();
-        UserRecord user = (UserRecord) session.getAttribute("user");
-        List<GroupRecord> result = new ArrayList<>();
-        for (GroupRecord group : groups) {
-            boolean isMember = false;
-            if (user != null && group.users() != null) {
-                isMember = group.users().stream().anyMatch(member -> member.id().equals(user.id()));
-            }
-            result.add(group.withIsMember(isMember));
-        }
-        return new ResponseEntity<>(result, HttpStatus.OK);
+    public GroupRecord findById(@PathVariable String id, @SessionAttribute(SessionAuth.USER_ID) String callerId) {
+        return groupService.findById(id, callerId);
     }
 
     @PostMapping
-    public ResponseEntity save(@NonNull @RequestBody CreateGroupRequest group, HttpSession session) {
-        try {
-            UserRecord user = (UserRecord) session.getAttribute("user");
-            if (user == null) {
-                return new ResponseEntity<>("User not logged in", HttpStatus.UNAUTHORIZED);
-            }
+    @ResponseStatus(HttpStatus.CREATED)
+    public GroupRecord create(@RequestBody @Valid CreateGroupRequest request, @SessionAttribute(SessionAuth.USER_ID) String callerId) {
+        return groupService.create(request, callerId);
+    }
 
-            String creatorId = user.id();
-            groupService.save(new CreateGroupRequest(group.name(), group.description(), creatorId));
-            return new ResponseEntity<>(HttpStatus.CREATED);
-        } catch (Exception e) {
-            return new ResponseEntity<>(HttpStatus.INTERNAL_SERVER_ERROR);
-        }
+    @PutMapping("/{id}")
+    public GroupRecord update(@PathVariable String id, @RequestBody @Valid CreateGroupRequest request,
+                              @SessionAttribute(SessionAuth.USER_ID) String callerId) {
+        return groupService.update(id, request, callerId);
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity deleteById(@NonNull @PathVariable String id) {
-        try {
-            groupService.deleteById(id);
-            return new ResponseEntity<>(HttpStatus.NO_CONTENT);
-        } catch (Exception e) {
-            return new ResponseEntity<>(HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @PutMapping
-    public ResponseEntity update(@NonNull @RequestBody CreateGroupRequest group) {
-        try {
-            groupService.save(group);
-            return new ResponseEntity<>(HttpStatus.OK);
-        } catch (Exception e) {
-            return new ResponseEntity<>(HttpStatus.INTERNAL_SERVER_ERROR);
-        }
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(@PathVariable String id, @SessionAttribute(SessionAuth.USER_ID) String callerId) {
+        groupService.delete(id, callerId);
     }
 
     @PutMapping("/joinGroup")
-    public ResponseEntity joinGroup(@NonNull @RequestBody JoinGroupRequest joinGroupRequest, HttpSession session) {
-        try {
-            UserRecord user = (UserRecord) session.getAttribute("user");
-            if (user == null) {
-                return new ResponseEntity<>("User not logged in", HttpStatus.UNAUTHORIZED);
-            }
-
-            String userId = user.id();
-            groupService.joinGroupWithCode(joinGroupRequest.groupCode(), userId);
-            return new ResponseEntity<>(HttpStatus.ACCEPTED);
-        } catch (Exception e) {
-            return new ResponseEntity<>(HttpStatus.INTERNAL_SERVER_ERROR);
-        }
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public void joinGroup(@RequestBody @Valid JoinGroupRequest request, @SessionAttribute(SessionAuth.USER_ID) String callerId) {
+        groupService.joinWithCode(request.groupCode(), callerId);
     }
-
 }

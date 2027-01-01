@@ -6,19 +6,28 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
 
 @Component
 public class RateLimitingFilter extends OncePerRequestFilter {
 
     private final RateLimiter rateLimiter;
+    private final Set<String> trustedProxies;
 
-    public RateLimitingFilter(RateLimiter rateLimiter) {
+    public RateLimitingFilter(RateLimiter rateLimiter,
+                              @Value("${booking.rate-limit.trusted-proxies}") Set<String> trustedProxies) {
         this.rateLimiter = rateLimiter;
+        this.trustedProxies = trustedProxies;
     }
 
     final String jsonResponse = """
@@ -28,13 +37,6 @@ public class RateLimitingFilter extends OncePerRequestFilter {
     }
     """;
 
-    /**
-     * @param request
-     * @param response
-     * @param filterChain
-     * @throws ServletException
-     * @throws IOException
-     */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
         String clientIp = extractClientIp(request);
@@ -52,11 +54,23 @@ public class RateLimitingFilter extends OncePerRequestFilter {
         }
     }
 
+    /**
+     * The address to limit. X-Forwarded-For is only believed when the peer is a trusted proxy, and is
+     * read from the right: each proxy appends the address it saw, whereas the left end is client input.
+     */
     private String extractClientIp(HttpServletRequest request) {
-        String ip = request.getHeader("x-forwarded-for");
-        if (ip != null && !ip.isEmpty()) {
-            return ip.split(",")[0].trim();
+        String client = request.getRemoteAddr();
+        List<String> hops = new ArrayList<>();
+        for (String header : Collections.list(request.getHeaders("X-Forwarded-For"))) {
+            hops.addAll(Arrays.asList(header.split(",")));
         }
-        return request.getRemoteAddr();
+        for (int i = hops.size() - 1; i >= 0 && trustedProxies.contains(client); i--) {
+            String hop = hops.get(i).trim();
+            if (hop.isEmpty()) {
+                break;
+            }
+            client = hop;
+        }
+        return client;
     }
 }

@@ -9,7 +9,7 @@ export interface SystemConfigDetail {
   updatedAt: string
 }
 
-export type RemoteConfigDictionary = Record<string, any>
+export type RemoteConfigDictionary = Record<string, unknown>
 
 /**
  * Service Gateway for CineMind Remote Config SSOT.
@@ -34,7 +34,7 @@ export const remoteConfigService = {
    * Updates a configuration parameter live in PostgreSQL and evicts Redis cache.
    * Requires EXECUTIVE_ADMIN permission.
    */
-  async updateConfig(key: string, value: any): Promise<SystemConfigDetail> {
+  async updateConfig(key: string, value: unknown): Promise<SystemConfigDetail> {
     return apiClient.put<SystemConfigDetail>(`/api/v1/config/${encodeURIComponent(key)}`, { value })
   },
 }

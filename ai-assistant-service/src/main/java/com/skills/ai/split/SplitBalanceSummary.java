@@ -1,14 +1,13 @@
 package com.skills.ai.split;
 
+import java.math.BigDecimal;
 import java.util.Map;
 
-/**
- * Summary of a user's net debt/credit balances across all group movie expenses.
- */
+/** What a user is owed and owes across unsettled shares. */
 public record SplitBalanceSummary(
         String userId,
-        double totalPaidForOthers,
-        double totalOwedToOthers,
-        double netBalance,
-        Map<String, Double> balancesWithFriends
+        BigDecimal totalPaidForOthers,
+        BigDecimal totalOwedToOthers,
+        BigDecimal netBalance,
+        Map<String, BigDecimal> balancesWithFriends
 ) {}

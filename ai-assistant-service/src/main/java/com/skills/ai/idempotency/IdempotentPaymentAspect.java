@@ -3,6 +3,7 @@ package com.skills.ai.idempotency;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.skills.ai.auth.AuthService;
 import com.skills.ai.util.JsonUtils;
+import com.skills.ai.web.ApiException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.aspectj.lang.ProceedingJoinPoint;
@@ -55,11 +56,11 @@ public class IdempotentPaymentAspect {
         }
         HttpServletRequest req = attrs.getRequest();
         String rawKey = req.getHeader("Idempotency-Key");
-        if (rawKey == null || rawKey.isBlank()) {
-            return pjp.proceed();
+        if (rawKey == null || rawKey.isBlank() || rawKey.length() > 80) {
+            throw ApiException.badRequest("An Idempotency-Key header of up to 80 characters is required.");
         }
 
-        String userId = authService.getCurrentUser() != null ? authService.getCurrentUser().userId() : "anon";
+        String userId = authService.requireAuthenticated().userId();
         String scopedKey = userId + ":" + req.getMethod() + ":" + req.getRequestURI() + ":" + rawKey.trim();
         String requestHash = hashArgs(pjp.getArgs());
 
@@ -88,24 +89,25 @@ public class IdempotentPaymentAspect {
             }
         }
 
+        Object result;
         try {
-            Object result = pjp.proceed();
-            int statusCode = 200;
-            Object bodyObj = result;
-            if (result instanceof ResponseEntity<?> resp) {
-                statusCode = resp.getStatusCode().value();
-                bodyObj = resp.getBody();
-            }
-            String json = objectMapper.writeValueAsString(bodyObj);
-            jdbcTemplate.update(
-                    "UPDATE idempotency_records SET status = 'COMPLETED', status_code = ?, response_json = ? WHERE idempotency_key = ?",
-                    statusCode, json, scopedKey
-            );
-            return result;
-        } catch (Throwable ex) {
+            result = pjp.proceed();
+        } catch (Throwable failure) {
+            // The work was rolled back, so the same key may be tried again.
             jdbcTemplate.update("DELETE FROM idempotency_records WHERE idempotency_key = ?", scopedKey);
-            throw ex;
+            throw failure;
         }
+        // From here the payment has happened. Keep the key claimed even if saving the reply fails:
+        // a retry must never charge again.
+        int statusCode = result instanceof ResponseEntity<?> r ? r.getStatusCode().value() : 200;
+        Object body = result instanceof ResponseEntity<?> r ? r.getBody() : result;
+        try {
+            jdbcTemplate.update("UPDATE idempotency_records SET status = 'COMPLETED', status_code = ?, response_json = ? "
+                    + "WHERE idempotency_key = ?", statusCode, objectMapper.writeValueAsString(body), scopedKey);
+        } catch (Exception e) {
+            log.error("Payment done, but its reply could not be stored for replay", e);
+        }
+        return result;
     }
 
     private Object reconstructReturn(Class<?> returnType, int statusCode, String responseJson) throws Exception {
@@ -116,13 +118,9 @@ public class IdempotentPaymentAspect {
         return responseJson != null ? objectMapper.readValue(responseJson, returnType) : null;
     }
 
-    private String hashArgs(Object[] args) {
-        try {
-            String raw = objectMapper.writeValueAsString(args);
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(md.digest(raw.getBytes(StandardCharsets.UTF_8)));
-        } catch (Exception e) {
-            return String.valueOf(System.identityHashCode(args));
-        }
+    private String hashArgs(Object[] args) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256")
+                .digest(objectMapper.writeValueAsString(args).getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(digest);
     }
 }

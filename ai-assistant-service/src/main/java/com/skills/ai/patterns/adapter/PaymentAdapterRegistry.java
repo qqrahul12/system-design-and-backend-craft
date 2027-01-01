@@ -1,35 +1,25 @@
 package com.skills.ai.patterns.adapter;
 
-import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
-/**
- * Adapter Registry / Strategy Resolver:
- * Discovers and routes to the appropriate PaymentGatewayAdapter at runtime adhering strictly
- * to the Open/Closed Principle (OCP) and Liskov Substitution Principle (LSP) without instanceof downcasting.
- */
+/** Finds the adapter for a payment method. There is deliberately no fallback to another one. */
 @Component
-@RequiredArgsConstructor
 public class PaymentAdapterRegistry {
 
-    private final List<PaymentGatewayAdapter> adapters;
+    private final Map<PaymentMethod, PaymentGatewayAdapter> adapters;
 
-    public PaymentGatewayAdapter getAdapter(String paymentMethod) {
-        if (paymentMethod == null || paymentMethod.isBlank()) {
-            return adapters.stream()
-                    .filter(a -> a.supports("WALLET"))
-                    .findFirst()
-                    .orElseGet(() -> adapters.get(0));
-        }
+    public PaymentAdapterRegistry(List<PaymentGatewayAdapter> adapters) {
+        this.adapters = adapters.stream().collect(Collectors.toMap(PaymentGatewayAdapter::method, Function.identity()));
+    }
 
-        return adapters.stream()
-                .filter(a -> a.supports(paymentMethod))
-                .findFirst()
-                .orElseGet(() -> adapters.stream()
-                        .filter(a -> a.supports("CARD"))
-                        .findFirst()
-                        .orElseGet(() -> adapters.get(0)));
+    public PaymentGatewayAdapter get(PaymentMethod method) {
+        PaymentGatewayAdapter adapter = adapters.get(method);
+        if (adapter == null) throw new IllegalStateException("No adapter for " + method);
+        return adapter;
     }
 }

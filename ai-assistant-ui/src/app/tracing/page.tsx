@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import {
   Activity,
   Layers,
@@ -17,31 +17,11 @@ import {
   Server,
   Code2,
 } from 'lucide-react'
-import { telemetryService, authService, type UserPersona, Permissions, rbacPolicyEngine } from '@/services'
+import { getErrorMessage, telemetryService, type TraceRecord, type TraceSpan, Permissions, rbacPolicyEngine } from '@/services'
+import { useAuth } from '@/hooks/useAuth'
+import { AlertBanner } from '@/components/ui/AlertToast'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 import { OutboxMonitorPanel } from '@/components/tracing/OutboxMonitorPanel'
-
-interface TraceSpan {
-  traceId: string
-  spanId: string
-  parentSpanId: string | null
-  name: string
-  service: string
-  startTime: string
-  durationMs: number
-  status: 'OK' | 'ERROR' | 'BLOCKED'
-  attributes: Record<string, any>
-}
-
-interface TraceRecord {
-  traceId: string
-  operationName: string
-  startTime: string
-  totalDurationMs: number
-  status: string
-  spanCount: number
-  spans: TraceSpan[]
-}
 
 export default function TracingPage() {
   const [traces, setTraces] = useState<TraceRecord[]>([])
@@ -51,41 +31,34 @@ export default function TracingPage() {
   const [filterQuery, setFilterQuery] = useState('')
 
   // Auth RBAC State
-  const [currentUser, setCurrentUser] = useState<UserPersona | null>(null)
-  const [isLoadingAuth, setIsLoadingAuth] = useState(true)
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
+  const isAuthorized = Boolean(
+    currentUser && currentUser.isAuthenticated && rbacPolicyEngine.hasPermission(currentUser, Permissions.APM_TRACES)
+  )
+  const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    authService.getCurrentUser()
-      .then((u) => {
-        setCurrentUser(u)
-        setIsLoadingAuth(false)
-      })
-      .catch(() => setIsLoadingAuth(false))
-  }, [])
-
-  useEffect(() => {
-    fetchTraces()
-    const timer = setInterval(fetchTraces, 6000)
-    return () => clearInterval(timer)
-  }, [])
-
-  const fetchTraces = async () => {
+  const fetchTraces = useCallback(async () => {
     setIsRefreshing(true)
     try {
       const data = await telemetryService.getTraces()
-      setTraces(data as any)
-      if (data.length > 0 && !selectedTrace) {
-        setSelectedTrace(data[0] as any)
-        if (data[0].spans?.length > 0) {
-          setSelectedSpan(data[0].spans[0] as any)
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to fetch traces:', e)
+      setTraces(data)
+      setError(null)
+      // Keep the selection while the list refreshes
+      setSelectedTrace((prev) => prev ?? data[0] ?? null)
+      setSelectedSpan((prev) => prev ?? data[0]?.spans?.[0] ?? null)
+    } catch (err) {
+      setError(getErrorMessage(err, 'Traces could not be loaded'))
     } finally {
       setIsRefreshing(false)
     }
-  }
+  }, [])
+
+  useEffect(() => {
+    if (!isAuthorized) return
+    fetchTraces()
+    const timer = setInterval(fetchTraces, 6000)
+    return () => clearInterval(timer)
+  }, [isAuthorized, fetchTraces])
 
   const handleSelectTrace = (t: TraceRecord) => {
     setSelectedTrace(t)
@@ -109,9 +82,6 @@ export default function TracingPage() {
     ? Math.max(...traces.map((t) => t.totalDurationMs))
     : 0
 
-  const isAuthorized = Boolean(
-    currentUser && currentUser.isAuthenticated && rbacPolicyEngine.hasPermission(currentUser, Permissions.APM_TRACES)
-  )
 
   if (!isAuthorized && !isLoadingAuth) {
     return (
@@ -126,6 +96,7 @@ export default function TracingPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-8 pb-16">
+      {error && <AlertBanner type="error" title="Tracing" message={error} />}
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#222] pb-6">
         <div>
@@ -182,6 +153,7 @@ export default function TracingPage() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#555]" />
             <input
               type="text"
+              aria-label="Search traces"
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
               placeholder="Search traces by ID or op..."

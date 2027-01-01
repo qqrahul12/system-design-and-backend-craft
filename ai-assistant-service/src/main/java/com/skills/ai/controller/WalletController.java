@@ -1,101 +1,69 @@
 package com.skills.ai.controller;
 
 import com.skills.ai.auth.AuthService;
+import com.skills.ai.auth.AuthService.UserProfile;
 import com.skills.ai.idempotency.IdempotentPayment;
-import com.skills.ai.outbox.OutboxService;
 import com.skills.ai.wallet.WalletService;
+import com.skills.ai.wallet.WalletService.WalletSummary;
+import com.skills.ai.wallet.WalletService.WalletTransaction;
+import com.skills.ai.web.ApiException;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.Collections;
-import java.util.Map;
+import java.math.BigDecimal;
 
-/**
- * REST Controller exposing CineMind Fintech Digital Wallet operations with authentication verification.
- */
-@Slf4j
+/** The signed-in user's CineCash wallet, and goodwill credit issued by managers. */
 @RestController
 @RequestMapping("/api/v1/wallet")
 @RequiredArgsConstructor
 public class WalletController {
 
-    private final WalletService walletService;
-    private final AuthService authService;
+    public record TopUpRequest(@NotNull BigDecimal amount) {}
+    public record PayRequest(@NotNull BigDecimal amount, @NotBlank @Size(max = 255) String description) {}
+    public record CompRequest(@NotBlank String recipientEmail, @NotNull BigDecimal amount,
+                              @NotBlank @Size(max = 255) String reason) {}
+    public record CurrencyRequest(@NotBlank String currency) {}
 
-    @Autowired(required = false)
-    private OutboxService outboxService;
+    private final WalletService wallets;
+    private final AuthService auth;
 
     @GetMapping
-    public ResponseEntity<WalletService.WalletSummary> getWalletSummary() {
-        AuthService.UserProfile user = authService.getCurrentUser();
-        if (user == null || !user.isAuthenticated()) {
-            return ResponseEntity.ok(new WalletService.WalletSummary(
-                    "WLT-ANONYMOUS",
-                    "USD",
-                    0.00,
-                    0,
-                    Collections.emptyList()
-            ));
-        }
-        return ResponseEntity.ok(walletService.getWalletSummary());
+    public WalletSummary summary() {
+        return wallets.summary(auth.requireAuthenticated().userId());
     }
 
     @IdempotentPayment
     @PostMapping("/topup")
-    public ResponseEntity<?> topUp(@RequestBody Map<String, Object> req) {
-        AuthService.UserProfile user = authService.getCurrentUser();
-        if (user == null || !user.isAuthenticated()) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", "Sign in required to load CineCash wallet"));
-        }
-        Number amountNum = (Number) req.getOrDefault("amount", 50.0);
-        double amount = amountNum != null ? amountNum.doubleValue() : 50.0;
-        String method = (String) req.getOrDefault("paymentMethod", "Stripe Instant ACH / Card");
-        return ResponseEntity.ok(walletService.topUp(amount, method));
+    public WalletTransaction topUp(@Valid @RequestBody TopUpRequest request) {
+        return wallets.topUp(auth.requireAuthenticated().userId(), request.amount());
     }
 
     @IdempotentPayment
     @PostMapping("/pay")
-    public ResponseEntity<?> pay(@RequestBody Map<String, Object> req) {
-        AuthService.UserProfile user = authService.getCurrentUser();
-        if (user == null || !user.isAuthenticated()) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", "Sign in required to debit CineCash wallet"));
-        }
-        Number amountNum = (Number) req.getOrDefault("amount", 24.0);
-        double amount = amountNum != null ? amountNum.doubleValue() : 24.0;
-        String type = (String) req.getOrDefault("type", "TICKET_PAYMENT");
-        String desc = (String) req.getOrDefault("description", "CineMind 1-Click Wallet Checkout");
-        WalletService.WalletTransaction txn = walletService.debit(amount, type, desc);
-        if (outboxService != null && txn != null) {
-            outboxService.enqueueEvent(
-                    "WALLET",
-                    txn.txnId(),
-                    "WALLET_DEBITED",
-                    user.userId(),
-                    Map.of("amount", amount, "summary", String.format("Charged $%.2f for %s", amount, desc)),
-                    "WALLET_DEBIT:" + txn.txnId()
-            );
-        }
-        return ResponseEntity.ok(txn);
+    public WalletTransaction pay(@Valid @RequestBody PayRequest request) {
+        return wallets.debit(auth.requireAuthenticated().userId(), request.amount(), "PURCHASE", request.description());
     }
 
+    @IdempotentPayment
+    @PostMapping("/comp")
+    public WalletTransaction comp(@Valid @RequestBody CompRequest request) {
+        UserProfile manager = auth.requirePermission("MANAGE_THEATRE");
+        UserProfile customer = auth.findProfileByEmail(request.recipientEmail());
+        if (customer == null) throw ApiException.notFound("No customer has that email address.");
+        if (customer.userId().equals(manager.userId())) throw ApiException.forbidden("You cannot credit your own wallet.");
+        return wallets.credit(customer.userId(), request.amount(), "GOODWILL", request.reason() + " (by " + manager.userId() + ")");
+    }
+
+    /** Prices are in dollars and no conversion exists, so a balance cannot be relabelled as another currency. */
     @PostMapping("/currency")
-    public ResponseEntity<?> setCurrency(@RequestBody Map<String, String> req) {
-        AuthService.UserProfile user = authService.getCurrentUser();
-        if (user == null || !user.isAuthenticated()) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", "Sign in required to change wallet currency"));
+    public WalletSummary currency(@Valid @RequestBody CurrencyRequest request) {
+        if (!"USD".equalsIgnoreCase(request.currency().trim())) {
+            throw ApiException.conflict("CineCash is held in US dollars only.");
         }
-        String currency = req.get("currency");
-        if (currency == null || currency.isBlank()) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Currency field is required"));
-        }
-        try {
-            return ResponseEntity.ok(walletService.updateCurrency(currency));
-        } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+        return summary();
     }
 }

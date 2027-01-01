@@ -1,58 +1,59 @@
 'use client'
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Paper, List, ListItemAvatar, ListItemText, Avatar, Typography, Box, ListItemButton, Button, Dialog, DialogTitle, DialogContent, DialogActions, TextField, CircularProgress, ListItem } from "@mui/material";
 import GroupIcon from "@mui/icons-material/Group";
 import {GroupChatTabs} from "@app/components/GroupChatTabs";
-import { joinGroup } from "@app/client/GroupClient";
+import { getGroupExpenses, getGroups, joinGroup } from "@app/client/GroupClient";
+import { Expense, Group } from "@app/schema/types";
 
-export interface Group {
-  id: String;
-  name: string;
-  description?: string;
-  groupCode?: string;
-  isMember?: boolean;
-}
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
 
-interface AllGroupsListProps {
-  groups: Group[];
-  onGroupSelect?: (group: Group) => void;
-}
-
-const AllGroupsList: React.FC<AllGroupsListProps> = ({ groups }) => {
-    const [currentGroup, setCurrentGroup] = React.useState<Group | null>(null);
-    const [currentGroupExpenses, setCurrentGroupExpenses] = React.useState<any[]>([]);
-    const [joinDialogOpen, setJoinDialogOpen] = useState(false);
+const AllGroupsList: React.FC = () => {
+    const [groups, setGroups] = useState<Group[]>([]);
+    const [listError, setListError] = useState('');
+    const [currentGroup, setCurrentGroup] = useState<Group | null>(null);
+    const [currentGroupExpenses, setCurrentGroupExpenses] = useState<Expense[]>([]);
     const [selectedGroup, setSelectedGroup] = useState<Group | null>(null);
-    const [userName, setUserName] = useState('');
+    const [groupCode, setGroupCode] = useState('');
     const [isJoining, setIsJoining] = useState(false);
     const [joinError, setJoinError] = useState('');
 
-    const onGroupClick = async (group: Group) => {
-        const res = await fetch(`http://localhost:8080/expense/groups/${group.id}`, { cache: "no-store" });
-        const expenseList = await res.json();
-        setCurrentGroup(group);
-        setCurrentGroupExpenses(expenseList);
-    }
+    // Loaded in the browser, because only the browser has the session cookie.
+    const loadGroups = useCallback(async () => {
+        try {
+            setGroups(await getGroups());
+            setListError('');
+        } catch (error) {
+            setListError(errorMessage(error));
+        }
+    }, []);
 
-    const handleJoinClick = (e: React.MouseEvent, group: Group) => {
-        e.stopPropagation(); // Prevent triggering the ListItemButton click
+    useEffect(() => { void loadGroups(); }, [loadGroups]);
+
+    const openGroup = async (group: Group) => {
+        try {
+            setCurrentGroupExpenses(await getGroupExpenses(group.id));
+            setCurrentGroup(group);
+        } catch (error) {
+            setListError(errorMessage(error));
+        }
+    };
+
+    const openJoinDialog = (group: Group) => {
+        setGroupCode('');
+        setJoinError('');
         setSelectedGroup(group);
-        setJoinDialogOpen(true);
     };
 
     const handleJoinGroup = async () => {
-        if (!selectedGroup || !userName || !selectedGroup.groupCode) return;
-        
         try {
             setIsJoining(true);
             setJoinError('');
-            await joinGroup(selectedGroup.groupCode, userName);
-            setJoinDialogOpen(false);
-            setUserName('');
-            // You could add a success notification here
+            await joinGroup(groupCode);
+            setSelectedGroup(null);
+            await loadGroups();
         } catch (error) {
-            console.error("Failed to join group:", error);
-            setJoinError('Failed to join group. Please try again.');
+            setJoinError(errorMessage(error));
         } finally {
             setIsJoining(false);
         }
@@ -68,17 +69,18 @@ const AllGroupsList: React.FC<AllGroupsListProps> = ({ groups }) => {
           <Typography variant="h6" sx={{p: 2}}>
               All Groups
           </Typography>
+          {listError && <Typography color="error" sx={{px: 2}}>{listError}</Typography>}
           <List>
               {groups.map((group) => (
                   <ListItem
-                      key={group.groupCode}
+                      key={group.id}
                       secondaryAction={
                           group.isMember ? (
                               <Button 
                                   variant="outlined" 
                                   color="primary"
                                   size="small"
-                                  onClick={() => onGroupClick(group)}
+                                  onClick={() => openGroup(group)}
                               >
                                   View
                               </Button>
@@ -87,14 +89,14 @@ const AllGroupsList: React.FC<AllGroupsListProps> = ({ groups }) => {
                                   variant="contained" 
                                   color="primary"
                                   size="small"
-                                  onClick={(e) => handleJoinClick(e, group)}
+                                  onClick={() => openJoinDialog(group)}
                               >
                                   Join
                               </Button>
                           )
                       }
                   >
-                      <ListItemButton onClick={() => onGroupClick(group)}>
+                      <ListItemButton onClick={() => group.isMember ? openGroup(group) : openJoinDialog(group)}>
                           <ListItemAvatar>
                               <Avatar>
                                   <GroupIcon/>
@@ -108,11 +110,11 @@ const AllGroupsList: React.FC<AllGroupsListProps> = ({ groups }) => {
       </Paper>
 
       {/* Join Group Dialog */}
-      <Dialog open={joinDialogOpen} onClose={() => !isJoining && setJoinDialogOpen(false)}>
+      <Dialog open={selectedGroup !== null} onClose={() => !isJoining && setSelectedGroup(null)}>
           <DialogTitle>Join {selectedGroup?.name}</DialogTitle>
           <DialogContent>
               <Typography variant="body2" color="text.secondary" gutterBottom>
-                  Enter your name to join this group.
+                  Ask a member for the group code.
               </Typography>
               {joinError && (
                   <Typography color="error" variant="body2" sx={{ mb: 2 }}>
@@ -122,18 +124,18 @@ const AllGroupsList: React.FC<AllGroupsListProps> = ({ groups }) => {
               <TextField
                   autoFocus
                   margin="dense"
-                  label="Your Name"
+                  label="Group Code"
                   type="text"
                   fullWidth
                   variant="outlined"
-                  value={userName}
-                  onChange={(e) => setUserName(e.target.value)}
+                  value={groupCode}
+                  onChange={(e) => setGroupCode(e.target.value)}
                   disabled={isJoining}
               />
           </DialogContent>
           <DialogActions>
               <Button 
-                  onClick={() => setJoinDialogOpen(false)} 
+                  onClick={() => setSelectedGroup(null)} 
                   disabled={isJoining}
               >
                   Cancel
@@ -141,7 +143,7 @@ const AllGroupsList: React.FC<AllGroupsListProps> = ({ groups }) => {
               <Button 
                   onClick={handleJoinGroup} 
                   variant="contained" 
-                  disabled={!userName || isJoining}
+                  disabled={!groupCode || isJoining}
                   startIcon={isJoining ? <CircularProgress size={20} color="inherit" /> : null}
               >
                   {isJoining ? 'Joining...' : 'Join'}

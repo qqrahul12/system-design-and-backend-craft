@@ -2,6 +2,7 @@ package com.skills.ai.promo;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.skills.ai.util.JsonUtils;
+import com.skills.ai.web.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -95,7 +96,7 @@ public class PromoServiceImpl implements PromoService {
         for (String code : result.appliedPromos()) {
             int updated = jdbcTemplate.update(updateSql, code);
             if (updated == 0) {
-                throw new IllegalStateException("Promotion quota exhausted during redemption: " + code);
+                throw ApiException.conflict("Promo code " + code + " has just been used up.");
             }
         }
         log.info("[PromoService] Redeemed promos={} discount=${}", result.appliedPromos(), result.discountAmount());

@@ -9,7 +9,6 @@ public record Auditorium(
         String name,
         String format,
         int capacity,
-        double surgeMultiplier,
         String perk,
         String soundSystem
 ) {}

@@ -1,456 +1,230 @@
 package com.skills.ai.concessions;
 
 import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.skills.ai.persistence.queries.ConcessionSqlQueries;
+import com.skills.ai.auth.AuthService.UserProfile;
+import com.skills.ai.cache.RedisCache;
+import com.skills.ai.patterns.adapter.PaymentMethod;
+import com.skills.ai.util.AfterCommit;
 import com.skills.ai.util.JsonUtils;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.skills.ai.web.ApiException;
+import com.skills.ai.web.EventBroadcaster;
+import com.skills.ai.web.LiveStreams;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.listener.ChannelTopic;
-import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Sinks;
 
+import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.*;
-import java.util.stream.Collectors;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 
 import static com.skills.ai.persistence.queries.ConcessionSqlQueries.*;
 
-/**
- * Relational database-backed implementation of ConcessionsService managing CineMind Gourmet Concessions,
- * dietary validation, and real-time order lifecycle events across distributed cluster pods via Redis Pub/Sub.
- */
-@Slf4j
 @Service
 public class ConcessionsServiceImpl implements ConcessionsService {
 
-    private final String nodeId = UUID.randomUUID().toString().substring(0, 8);
-    private final JdbcTemplate jdbcTemplate;
-    private final ObjectMapper objectMapper;
-    private final StringRedisTemplate redisTemplate;
-    private static final String REDIS_KEY_MENU = "cinemind:concessions:menu";
-    private static final Duration CONCESSIONS_CACHE_TTL = Duration.ofMinutes(30);
-    private static final String REDIS_KEY_CONCESSIONS_COMBOS_PREFIX = "cinemind:concessions:combos:";
-    private final Sinks.Many<ConcessionOrder> orderEventSink =
-            Sinks.many().multicast().onBackpressureBuffer();
+    private static final String MENU_KEY = "cinemind:concessions:menu:v2";
+    private static final Duration MENU_TTL = Duration.ofMinutes(30);
+    /** Allowed statuses and the minutes left at each. */
+    private static final Map<String, Integer> STATUSES = Map.of(
+            "PREPARING", 8, "PLATED", 3, "READY", 3, "OUT_FOR_DELIVERY", 1, "DELIVERED", 0);
 
-    public ConcessionsServiceImpl(
-            JdbcTemplate jdbcTemplate,
-            ObjectMapper objectMapper,
-            @Autowired(required = false) StringRedisTemplate redisTemplate,
-            @Autowired(required = false) RedisMessageListenerContainer listenerContainer,
-            @Autowired(required = false) @Qualifier("orderEventsTopic") ChannelTopic orderEventsTopic
-    ) {
-        this.jdbcTemplate = jdbcTemplate;
-        this.objectMapper = objectMapper;
-        this.redisTemplate = redisTemplate;
-        initClusterPubSubListener(listenerContainer, orderEventsTopic);
-    }
+    private final JdbcTemplate jdbc;
+    private final RedisCache cache;
+    private final ConcessionPricing pricing;
+    private final ConcessionOrderProcessor checkout;
+    private final EventBroadcaster<ConcessionOrder> broadcaster;
 
-    private void initClusterPubSubListener(RedisMessageListenerContainer container, ChannelTopic topic) {
-        if (container != null && topic != null) {
-            try {
-                container.addMessageListener((message, pattern) -> {
-                    try {
-                        String body = new String(message.getBody());
-                        Map<String, Object> payload = objectMapper.readValue(body, new TypeReference<>() {});
-                        String senderNode = (String) payload.get("nodeId");
-                        if (!nodeId.equals(senderNode)) {
-                            ConcessionOrder order = objectMapper.convertValue(payload.get("order"), ConcessionOrder.class);
-                            if (order != null) {
-                                orderEventSink.tryEmitNext(order);
-                                log.debug("[Cluster Pub/Sub] Received remote concession order event on node {}: {}", nodeId, order.orderId());
-                            }
-                        }
-                    } catch (Exception e) {
-                        log.debug("Failed to deserialize cluster order event: {}", e.getMessage());
-                    }
-                }, topic);
-                log.info("Subscribed node {} to distributed Redis order topic: {}", nodeId, topic.getTopic());
-            } catch (Exception e) {
-                log.warn("Failed to register Redis Pub/Sub listener for concession orders: {}", e.getMessage());
-            }
-        }
-    }
-
-    private void broadcastOrderEvent(ConcessionOrder order) {
-        orderEventSink.tryEmitNext(order);
-        if (redisTemplate != null) {
-            java.util.concurrent.CompletableFuture.runAsync(() -> {
-                try {
-                    Map<String, Object> payload = Map.of(
-                            "nodeId", nodeId,
-                            "order", order
-                    );
-                    String json = objectMapper.writeValueAsString(payload);
-                    redisTemplate.convertAndSend("cinemind:topic:orders", json);
-                } catch (Exception e) {
-                    log.debug("Redis order event broadcast skipped: {}", e.getMessage());
-                }
-            });
-        }
+    ConcessionsServiceImpl(JdbcTemplate jdbc, StringRedisTemplate redis, ConcessionPricing pricing,
+                           ConcessionOrderProcessor checkout, LiveStreams streams,
+                           @Qualifier("orderEventsTopic") ChannelTopic topic) {
+        this.jdbc = jdbc;
+        this.cache = RedisCache.of(redis);
+        this.pricing = pricing;
+        this.checkout = checkout;
+        this.broadcaster = streams.open(topic, ConcessionOrder.class);
     }
 
     @Override
-    public Flux<ConcessionOrder> getOrderEvents() {
-        return orderEventSink.asFlux();
+    public Flux<ConcessionOrder> orderEvents() {
+        return broadcaster.events();
     }
+
+    // ------------------------------------------------------------------ orders
+
+    @Override
+    public Quote quote(List<CartLine> cart, Discount discount) {
+        return pricing.quote(pricing.resolve(cart), discount);
+    }
+
+    @Override
+    public ConcessionOrder placeOrder(UserProfile buyer, List<CartLine> cart, String deliverySeat, Discount discount, PaymentMethod method) {
+        if (method == null) throw ApiException.badRequest("Choose how to pay.");
+        if (deliverySeat == null || deliverySeat.isBlank() || deliverySeat.length() > 255) {
+            throw ApiException.badRequest("Tell us which seat or counter to bring this to.");
+        }
+        ConcessionOrder order = checkout.process(buyer,
+                new ConcessionOrderProcessor.Order(pricing.resolve(cart), deliverySeat.trim(), discount), method);
+        broadcaster.publish(order);
+        return order;
+    }
+
+    @Override
+    @Transactional
+    public ConcessionOrder updateOrderStatus(String orderId, String newStatus) {
+        String status = newStatus == null ? "" : newStatus.trim().toUpperCase(Locale.ROOT);
+        Integer minutes = STATUSES.get(status);
+        if (minutes == null) throw ApiException.badRequest("Status must be one of " + STATUSES.keySet().stream().sorted().toList() + ".");
+        if (jdbc.update(UPDATE_ORDER_STATUS, status, minutes, orderId) == 0) throw ApiException.notFound("Order not found.");
+        ConcessionOrder updated = jdbc.query(SELECT_ORDER + "WHERE order_id = ?", ConcessionsServiceImpl::mapOrder, orderId).get(0);
+        broadcaster.publish(updated);
+        return updated;
+    }
+
+    @Override
+    public List<ConcessionOrder> listOwn(UserProfile user) {
+        return jdbc.query(SELECT_ORDER + "WHERE user_id = ? ORDER BY created_at DESC LIMIT 200",
+                ConcessionsServiceImpl::mapOrder, user.userId());
+    }
+
+    @Override
+    public List<ConcessionOrder> listAll() {
+        return jdbc.query(SELECT_ORDER + "ORDER BY created_at DESC LIMIT 500", ConcessionsServiceImpl::mapOrder);
+    }
+
+    // ------------------------------------------------------------------ menu
 
     @Override
     public List<ConcessionItem> getMenu() {
-        if (redisTemplate != null) {
-            try {
-                String cached = redisTemplate.opsForValue().get(REDIS_KEY_MENU);
-                if (cached != null && !cached.isBlank()) {
-                    List<ConcessionItem> list = objectMapper.readValue(cached, new TypeReference<List<ConcessionItem>>() {});
-                    if (list != null && !list.isEmpty()) {
-                        return list;
-                    }
-                }
-            } catch (Exception e) {
-                log.debug("Redis menu cache check skipped: {}", e.getMessage());
-            }
-        }
-
-        if (jdbcTemplate != null) {
-            try {
-                List<ConcessionItem> items = jdbcTemplate.query(SELECT_ALL_ITEMS, this::mapRowToItem);
-                if (!items.isEmpty()) {
-                    if (redisTemplate != null) {
-                        try {
-                            redisTemplate.opsForValue().set(REDIS_KEY_MENU, objectMapper.writeValueAsString(items), CONCESSIONS_CACHE_TTL);
-                        } catch (Exception ignored) {}
-                    }
-                    return items;
-                }
-            } catch (Exception e) {
-                log.warn("Error loading concession items from PostgreSQL: {}", e.getMessage());
-            }
-        }
-        return Collections.emptyList();
-    }
-
-    @Override
-    public Optional<ConcessionItem> getItem(String id) {
-        if (id == null || id.isBlank()) return Optional.empty();
-        if (jdbcTemplate != null) {
-            try {
-                List<ConcessionItem> results = jdbcTemplate.query(SELECT_ITEM_BY_ID, this::mapRowToItem, id);
-                if (!results.isEmpty()) {
-                    return Optional.of(results.get(0));
-                }
-            } catch (Exception e) {
-                log.debug("Error fetching concession item {}: {}", id, e.getMessage());
-            }
-        }
-        return getMenu().stream().filter(i -> i.id().equalsIgnoreCase(id)).findFirst();
+        Optional<List<ConcessionItem>> cached = cache.getAndDeserialize(MENU_KEY,
+                raw -> JsonUtils.getMapper().readValue(raw, new TypeReference<List<ConcessionItem>>() {}));
+        if (cached.isPresent()) return cached.get();
+        List<ConcessionItem> items = jdbc.query(SELECT_ALL_ITEMS, ConcessionsServiceImpl::mapItem);
+        cache.serializeAndSet(MENU_KEY, items, JsonUtils::toJson, MENU_TTL);
+        return items;
     }
 
     @Override
     @Transactional
     public ConcessionItem saveItem(ConcessionItem item) {
-        if (item == null || jdbcTemplate == null) return item;
-        String id = (item.id() != null && !item.id().isBlank())
-                ? item.id()
-                : "cns-" + UUID.randomUUID().toString().substring(0, 8);
-
-        String dietaryCsv = (item.dietary() != null) ? String.join(", ", item.dietary()) : "";
-        String genreCsv = (item.genrePairings() != null) ? String.join(", ", item.genrePairings()) : "";
-        boolean inStock = item.inStock() == null || item.inStock();
-
-        jdbcTemplate.update(
-                UPSERT_ITEM,
-                id, item.name(), item.category(), item.price(), item.calories(),
-                item.icon() != null ? item.icon() : "🍿",
-                dietaryCsv, genreCsv, item.description(), inStock
-        );
-        invalidateConcessionsCache();
-        log.info("Saved concession item: id={}, name={}, price={}", id, item.name(), item.price());
-        return new ConcessionItem(id, item.name(), item.category(), item.price(), item.calories(),
-                item.icon() != null ? item.icon() : "🍿", item.dietary(), item.genrePairings(), item.description(), inStock);
+        if (item == null || item.name() == null || item.name().isBlank() || item.category() == null || item.category().isBlank()
+                || item.price() == null || item.price().signum() <= 0 || item.price().stripTrailingZeros().scale() > 2) {
+            throw ApiException.badRequest("An item needs a name, a category and a price above zero.");
+        }
+        String id = item.id() == null || item.id().isBlank() ? "cns-" + UUID.randomUUID().toString().substring(0, 8) : item.id();
+        ConcessionItem saved = new ConcessionItem(id, item.name(), item.category(), item.price(), item.calories(),
+                item.icon() == null ? "🍿" : item.icon(), item.dietary() == null ? List.of() : item.dietary(),
+                item.genrePairings() == null ? List.of() : item.genrePairings(), item.description(), item.isInStock());
+        jdbc.update(UPSERT_ITEM, id, saved.name(), saved.category(), saved.price(), saved.calories(), saved.icon(),
+                String.join(", ", saved.dietary()), String.join(", ", saved.genrePairings()), saved.description(), saved.isInStock());
+        menuChanged();
+        return saved;
     }
 
     @Override
     @Transactional
     public List<ConcessionItem> saveItems(List<ConcessionItem> items) {
-        if (items == null || items.isEmpty()) return List.of();
         return items.stream().map(this::saveItem).toList();
     }
 
     @Override
     @Transactional
     public Optional<ConcessionItem> toggleStock(String itemId, boolean inStock) {
-        if (itemId == null || jdbcTemplate == null) return Optional.empty();
-        int rows = jdbcTemplate.update(UPDATE_ITEM_STOCK, inStock, itemId);
-        if (rows > 0) {
-            invalidateConcessionsCache();
-            log.info("Updated stock status for item {}: inStock={}", itemId, inStock);
-            return getItem(itemId);
-        }
-        return Optional.empty();
+        if (jdbc.update(UPDATE_ITEM_STOCK, inStock, itemId) == 0) return Optional.empty();
+        menuChanged();
+        return jdbc.query(SELECT_ITEM_BY_ID, ConcessionsServiceImpl::mapItem, itemId).stream().findFirst();
     }
 
     @Override
     @Transactional
     public boolean deleteItem(String itemId) {
-        if (itemId == null || jdbcTemplate == null) return false;
-        int rows = jdbcTemplate.update(DELETE_ITEM, itemId);
-        if (rows > 0) {
-            invalidateConcessionsCache();
-            log.info("Deleted concession item: id={}", itemId);
-            return true;
-        }
-        return false;
+        boolean deleted = jdbc.update(DELETE_ITEM, itemId) > 0;
+        if (deleted) menuChanged();
+        return deleted;
     }
 
-    private void invalidateConcessionsCache() {
-        if (redisTemplate != null) {
-            try {
-                redisTemplate.delete(REDIS_KEY_MENU);
-                Set<String> comboKeys = redisTemplate.keys(REDIS_KEY_CONCESSIONS_COMBOS_PREFIX + "*");
-                if (comboKeys != null && !comboKeys.isEmpty()) {
-                    redisTemplate.delete(comboKeys);
-                }
-            } catch (Exception ignored) {}
-        }
+    /** Evicts only after commit; earlier, another request could put the old menu back. */
+    private void menuChanged() {
+        AfterCommit.run(() -> cache.evict(MENU_KEY));
     }
 
-    private ConcessionItem mapRowToItem(ResultSet rs, int rowNum) throws SQLException {
-        String dietaryCsv = rs.getString("dietary_tags_csv");
-        List<String> dietary = (dietaryCsv != null && !dietaryCsv.isBlank())
-                ? Arrays.stream(dietaryCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList()
-                : List.of();
+    // ------------------------------------------------------------------ suggestions
 
-        String genreCsv = rs.getString("genre_pairings_csv");
-        List<String> pairings = (genreCsv != null && !genreCsv.isBlank())
-                ? Arrays.stream(genreCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList()
-                : Collections.emptyList();
-
-        return new ConcessionItem(
-                rs.getString("id"),
-                rs.getString("name"),
-                rs.getString("category"),
-                rs.getDouble("price"),
-                rs.getInt("calories"),
-                rs.getString("icon"),
-                dietary,
-                pairings,
-                rs.getString("description"),
-                rs.getBoolean("in_stock")
-        );
-    }
-
+    /** A snack and a drink that suit the genre. Shown at the real price: there is no bundle discount. */
     @Override
     public List<ConcessionCombo> recommendCombos(String movieGenre, int partySize) {
-        String genre = (movieGenre != null && !movieGenre.isBlank()) ? movieGenre.trim() : "Sci-Fi";
-        int size = Math.max(1, partySize);
-
-        String cacheKey = REDIS_KEY_CONCESSIONS_COMBOS_PREFIX + genre.toLowerCase() + ":" + size;
-        if (redisTemplate != null) {
-            try {
-                String cached = redisTemplate.opsForValue().get(cacheKey);
-                if (cached != null && !cached.isBlank()) {
-                    List<ConcessionCombo> cachedCombos = objectMapper.readValue(cached, new TypeReference<List<ConcessionCombo>>() {});
-                    if (cachedCombos != null && !cachedCombos.isEmpty()) {
-                        log.debug("[Redis Cache HIT] Retrieved combos for genre={}, size={} in <1ms", genre, size);
-                        return cachedCombos;
-                    }
-                }
-            } catch (Exception e) {
-                log.debug("Redis combos cache check skipped: {}", e.getMessage());
-            }
-        }
-
+        String genre = movieGenre == null || movieGenre.isBlank() ? "Sci-Fi" : movieGenre.trim();
+        List<ConcessionItem> available = getMenu().stream().filter(ConcessionItem::isInStock)
+                .sorted((a, b) -> Boolean.compare(suits(b, genre), suits(a, genre))).toList();
         List<ConcessionCombo> combos = new ArrayList<>();
-        List<ConcessionItem> allItems = getMenu();
-        if (allItems.isEmpty()) {
-            return Collections.emptyList();
+
+        Optional<ConcessionItem> snack = available.stream().filter(i -> !isDrink(i)).findFirst();
+        Optional<ConcessionItem> drink = available.stream().filter(ConcessionsServiceImpl::isDrink).findFirst();
+        if (snack.isPresent() && drink.isPresent()) {
+            List<ConcessionItem> items = new ArrayList<>(List.of(snack.get(), drink.get()));
+            if (partySize >= 3) available.stream().filter(i -> !items.contains(i)).findFirst().ifPresent(items::add);
+            combos.add(combo("cmb-pairing", genre + " Pairing", items,
+                    snack.get().name() + " with " + drink.get().name() + ".", genre));
         }
-
-        List<ConcessionItem> inStock = allItems.stream()
-                .filter(ConcessionItem::isInStock)
-                .toList();
-        final List<ConcessionItem> effectiveInStock = inStock.isEmpty() ? allItems : inStock;
-
-        // Dynamically find items matching the requested genre
-        List<ConcessionItem> genreMatched = effectiveInStock.stream()
-                .filter(i -> i.genrePairings() != null && i.genrePairings().stream().anyMatch(g -> g.equalsIgnoreCase(genre)))
-                .toList();
-
-        // 1. Curated Genre-Specific Feature Combo (Main snack/popcorn + beverage)
-        ConcessionItem snack = genreMatched.stream()
-                .filter(i -> "POPCORN".equalsIgnoreCase(i.category()) || "SNACKS".equalsIgnoreCase(i.category()) || "HOT_FOOD".equalsIgnoreCase(i.category()))
-                .findFirst()
-                .orElseGet(() -> effectiveInStock.stream().filter(i -> !"BEVERAGES".equalsIgnoreCase(i.category())).findFirst().orElse(effectiveInStock.get(0)));
-
-        ConcessionItem drink = genreMatched.stream()
-                .filter(i -> "BEVERAGES".equalsIgnoreCase(i.category()))
-                .findFirst()
-                .orElseGet(() -> effectiveInStock.stream().filter(i -> "BEVERAGES".equalsIgnoreCase(i.category())).findFirst().orElse(effectiveInStock.get(effectiveInStock.size() > 1 ? 1 : 0)));
-
-        List<ConcessionItem> comboItems = new ArrayList<>(List.of(snack, drink));
-        if (size >= 3) {
-            effectiveInStock.stream()
-                    .filter(i -> !comboItems.contains(i))
-                    .findFirst()
-                    .ifPresent(comboItems::add);
+        Map<String, ConcessionItem> byCategory = new LinkedHashMap<>();
+        available.forEach(i -> byCategory.putIfAbsent(i.category(), i));
+        if (byCategory.size() >= 2) {
+            combos.add(combo("cmb-tasting", "Tasting Flight", byCategory.values().stream().limit(3).toList(),
+                    "One item from each part of the menu.", "Any"));
         }
-
-        double origPrice = comboItems.stream().mapToDouble(ConcessionItem::price).sum();
-        double discountedPrice = Math.round((origPrice * 0.82) * 100.0) / 100.0;
-        double savings = Math.round((origPrice - discountedPrice) * 100.0) / 100.0;
-
-        combos.add(new ConcessionCombo(
-                "cmb-" + genre.toLowerCase().replaceAll("[^a-z0-9]", "") + "-pairing",
-                "Sensory " + genre + " Experience Bundle",
-                comboItems,
-                origPrice,
-                discountedPrice,
-                savings,
-                "Curated sensory pairing: " + snack.name() + " paired with " + drink.name() + " formulated for " + genre + " theatrical screenings.",
-                genre
-        ));
-
-        // 2. Chef's Tasting Flight (Top distinct category items)
-        Map<String, ConcessionItem> byCategory = effectiveInStock.stream()
-                .collect(Collectors.toMap(ConcessionItem::category, item -> item, (existing, replacement) -> existing));
-        List<ConcessionItem> flightItems = new ArrayList<>(byCategory.values()).stream().limit(3).toList();
-        if (flightItems.size() >= 2) {
-            double flightOrig = flightItems.stream().mapToDouble(ConcessionItem::price).sum();
-            double flightDiscounted = Math.round((flightOrig * 0.80) * 100.0) / 100.0;
-            combos.add(new ConcessionCombo(
-                    "cmb-gourmet-flight",
-                    "Gourmet Concessions Tasting Flight",
-                    flightItems,
-                    flightOrig,
-                    flightDiscounted,
-                    Math.round((flightOrig - flightDiscounted) * 100.0) / 100.0,
-                    "Multi-course culinary flight featuring fresh kitchen selections tailored for the ultimate VIP lounge experience.",
-                    "Culinary"
-            ));
-        }
-
-        if (redisTemplate != null && !combos.isEmpty()) {
-            try {
-                redisTemplate.opsForValue().set(cacheKey, objectMapper.writeValueAsString(combos), CONCESSIONS_CACHE_TTL);
-                log.debug("[Redis Cache SET] Cached combos for genre={}, size={} with 30m TTL", genre, size);
-            } catch (Exception e) {
-                log.debug("Redis combos cache store skipped: {}", e.getMessage());
-            }
-        }
-
         return combos;
     }
 
-    @Override
-    @Transactional
-    public ConcessionOrder placeOrder(List<Map<String, Object>> items, String deliverySeat, double total) {
-        return placeOrder(items, deliverySeat, total, Instant.now());
+    private static ConcessionCombo combo(String id, String name, List<ConcessionItem> items, String why, String genre) {
+        BigDecimal price = items.stream().map(ConcessionItem::price).reduce(BigDecimal.ZERO, BigDecimal::add);
+        return new ConcessionCombo(id, name, items, price, price, BigDecimal.ZERO, why, genre);
     }
 
-    @Override
-    @Transactional
-    public ConcessionOrder placeOrder(List<Map<String, Object>> items, String deliverySeat, double total, Instant createdAt) {
-        String orderId = "FB-" + UUID.randomUUID().toString().substring(0, 5).toUpperCase();
-        Instant orderTime = (createdAt != null) ? createdAt : Instant.now();
-        List<Map<String, Object>> orderItems = (items != null) ? items : List.of();
-        double orderTotal = (total > 0) ? total : 18.50;
-        String seat = (deliverySeat != null && !deliverySeat.isBlank()) ? deliverySeat : "Express VIP Pickup Counter";
-
-        String itemsJson = JsonUtils.toJsonOrFallback(orderItems, "[]");
-
-        jdbcTemplate.update(
-                INSERT_ORDER,
-                orderId, itemsJson, seat, orderTotal, "PREPARING", 8, Timestamp.from(orderTime)
-        );
-
-        ConcessionOrder order = ConcessionOrder.builder()
-                .orderId(orderId)
-                .items(orderItems)
-                .totalAmount(orderTotal)
-                .deliverySeat(seat)
-                .status("PREPARING")
-                .estimatedMinutes(8)
-                .createdAt(orderTime)
-                .build();
-
-        broadcastOrderEvent(order);
-        log.info("Placed concessions order: id={}, total={}, deliverySeat={}", orderId, orderTotal, seat);
-        return order;
+    private static boolean suits(ConcessionItem item, String genre) {
+        return item.genrePairings() != null && item.genrePairings().stream().anyMatch(genre::equalsIgnoreCase);
     }
 
-    @Override
-    @Transactional
-    public Optional<ConcessionOrder> updateOrderStatus(String orderId, String newStatus) {
-        List<ConcessionOrder> matches = jdbcTemplate.query(
-                SELECT_ORDER_BY_ID,
-                this::mapRowToOrder,
-                orderId
-        );
-        if (matches.isEmpty()) {
-            return Optional.empty();
-        }
-        ConcessionOrder existing = matches.get(0);
-        String cleanStatus = (newStatus != null && !newStatus.isBlank()) ? newStatus.toUpperCase().trim() : "PLATED";
-        int newEst = switch (cleanStatus) {
-            case "PLATED", "READY" -> 3;
-            case "OUT_FOR_DELIVERY" -> 1;
-            case "DELIVERED" -> 0;
-            default -> Math.max(1, existing.estimatedMinutes() - 2);
-        };
-
-        jdbcTemplate.update(
-                UPDATE_ORDER_STATUS,
-                cleanStatus, newEst, orderId
-        );
-
-        ConcessionOrder updated = ConcessionOrder.builder()
-                .orderId(existing.orderId())
-                .items(existing.items())
-                .totalAmount(existing.totalAmount())
-                .deliverySeat(existing.deliverySeat())
-                .status(cleanStatus)
-                .estimatedMinutes(newEst)
-                .createdAt(existing.createdAt())
-                .build();
-
-        broadcastOrderEvent(updated);
-        log.info("Order status updated: orderId={}, status={}, remainingMinutes={}", orderId, cleanStatus, newEst);
-        return Optional.of(updated);
+    private static boolean isDrink(ConcessionItem item) {
+        return "BEVERAGES".equalsIgnoreCase(item.category());
     }
 
-    @Override
-    public List<ConcessionOrder> listOrders() {
-        return jdbcTemplate.query(
-                SELECT_ALL_ORDERS,
-                this::mapRowToOrder
-        );
+    // ------------------------------------------------------------------ rows
+
+    private static List<String> csv(String value) {
+        return value == null || value.isBlank() ? List.of()
+                : Arrays.stream(value.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
     }
 
-    private ConcessionOrder mapRowToOrder(ResultSet rs, int rowNum) throws SQLException {
-        String itemsJson = rs.getString("items_json");
-        List<Map<String, Object>> items = JsonUtils.fromJsonListOfMaps(itemsJson);
-        Timestamp ts = rs.getTimestamp("created_at");
-        Instant createdAt = (ts != null) ? ts.toInstant() : Instant.now();
+    private static ConcessionItem mapItem(ResultSet rs, int row) throws SQLException {
+        return new ConcessionItem(rs.getString("id"), rs.getString("name"), rs.getString("category"), rs.getBigDecimal("price"),
+                rs.getInt("calories"), rs.getString("icon"), csv(rs.getString("dietary_tags_csv")),
+                csv(rs.getString("genre_pairings_csv")), rs.getString("description"), rs.getBoolean("in_stock"));
+    }
 
-        return ConcessionOrder.builder()
-                .orderId(rs.getString("order_id"))
-                .items(items)
-                .totalAmount(rs.getDouble("total_amount"))
-                .deliverySeat(rs.getString("delivery_seat"))
-                .status(rs.getString("status"))
-                .estimatedMinutes(rs.getInt("estimated_minutes"))
-                .createdAt(createdAt)
-                .build();
+    private static ConcessionOrder mapOrder(ResultSet rs, int row) throws SQLException {
+        // Orders from before this format used "qty" and had no item id.
+        List<ConcessionOrder.Line> lines = JsonUtils.fromJsonListOfMaps(rs.getString("items_json")).stream().map(m -> {
+            Object quantity = m.getOrDefault("quantity", m.getOrDefault("qty", 1));
+            Object price = m.get("price");
+            return new ConcessionOrder.Line((String) m.get("id"), String.valueOf(m.getOrDefault("name", "Item")),
+                    quantity instanceof Number n ? n.intValue() : 1, price == null ? null : new BigDecimal(price.toString()));
+        }).toList();
+        Timestamp created = rs.getTimestamp("created_at");
+        return new ConcessionOrder(rs.getString("order_id"), rs.getString("user_id"), lines, rs.getBigDecimal("total_amount"),
+                rs.getString("payment_method"), rs.getString("delivery_seat"), rs.getString("status"),
+                rs.getInt("estimated_minutes"), created == null ? null : created.toInstant());
     }
 }

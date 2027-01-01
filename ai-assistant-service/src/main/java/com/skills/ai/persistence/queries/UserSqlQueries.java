@@ -8,15 +8,27 @@ public final class UserSqlQueries {
 
     private UserSqlQueries() {}
 
-    public static final String SELECT_ALL_USERS =
+    /** The fixed demo accounts from V1__baseline.sql. */
+    public static final String SELECT_SEEDED_USERS =
             "SELECT user_id, full_name, email, password_hash, role, role_display_name, membership_tier, " +
             "discount_rate, avatar_url, permissions_csv, is_authenticated " +
-            "FROM user_profiles ORDER BY user_id ASC";
+            "FROM user_profiles WHERE user_id IN " +
+            "('usr-vip-001', 'usr-adm-002', 'usr-ush-003', 'usr-gst-004', 'usr-mgr-005') ORDER BY user_id";
 
-    public static final String SELECT_USER_BY_ROLE =
+    public static final String SELECT_USER_BY_ID =
             "SELECT user_id, full_name, email, password_hash, role, role_display_name, membership_tier, " +
             "discount_rate, avatar_url, permissions_csv, is_authenticated " +
-            "FROM user_profiles WHERE role = ?";
+            "FROM user_profiles WHERE user_id = ?";
+
+    public static final String INSERT_PATRON =
+            "INSERT INTO user_profiles (user_id, full_name, email, password_hash, role, role_display_name, " +
+            "membership_tier, permissions_csv) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING";
+
+    public static final String UPSERT_ADMINISTRATOR =
+            "INSERT INTO user_profiles (user_id, full_name, email, password_hash, role, role_display_name, permissions_csv) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, " +
+            "role = EXCLUDED.role, role_display_name = EXCLUDED.role_display_name, " +
+            "permissions_csv = EXCLUDED.permissions_csv, updated_at = CURRENT_TIMESTAMP";
 
     public static final String SELECT_USER_BY_EMAIL =
             "SELECT user_id, full_name, email, password_hash, role, role_display_name, membership_tier, " +
@@ -31,7 +43,6 @@ public final class UserSqlQueries {
             "ON CONFLICT (user_id) DO UPDATE SET " +
             "full_name = EXCLUDED.full_name, " +
             "email = EXCLUDED.email, " +
-            "password_hash = COALESCE(EXCLUDED.password_hash, user_profiles.password_hash), " +
             "role = EXCLUDED.role, " +
             "role_display_name = EXCLUDED.role_display_name, " +
             "membership_tier = EXCLUDED.membership_tier, " +

@@ -4,7 +4,7 @@
 # 1. Base Node 20 with pnpm
 # -----------------------------------------------------------------------------
 FROM node:20-alpine AS base
-RUN corepack enable && corepack prepare pnpm@latest --activate
+RUN corepack enable && corepack prepare pnpm@8.15.5 --activate
 WORKDIR /app
 
 # -----------------------------------------------------------------------------

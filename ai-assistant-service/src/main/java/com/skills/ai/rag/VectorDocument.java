@@ -20,6 +20,7 @@ public class VectorDocument {
     private String title;
     private String content;
     private List<Double> embedding;
+    private String embeddingModel;
     private Map<String, Object> metadata;
     private double similarityScore;
 }

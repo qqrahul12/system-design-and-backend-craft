@@ -1,20 +1,24 @@
 import { apiClient } from './apiClient';
 
 export interface TraceSpan {
+  traceId: string;
   spanId: string;
+  parentSpanId: string | null;
   name: string;
-  component: string;
+  service: string;
+  startTime: string;
   durationMs: number;
-  status: string;
-  attributes: Record<string, any>;
+  status: 'OK' | 'ERROR' | 'BLOCKED';
+  attributes: Record<string, unknown>;
 }
 
 export interface TraceRecord {
   traceId: string;
   operationName: string;
   startTime: string;
-  durationMs: number;
+  totalDurationMs: number;
   status: string;
+  spanCount: number;
   spans: TraceSpan[];
 }
 

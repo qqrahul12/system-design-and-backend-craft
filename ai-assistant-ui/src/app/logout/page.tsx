@@ -1,22 +1,31 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
-import { LogOut, CheckCircle2, ArrowRight, Film, Key, Loader2, PauseCircle } from 'lucide-react'
-import { authService } from '@/services'
+import { LogOut, AlertCircle, CheckCircle2, ArrowRight, Film, Key, Loader2, PauseCircle } from 'lucide-react'
+import { authService, getErrorMessage } from '@/services'
 
 export default function LogoutPage() {
   const router = useRouter()
   const [done, setDone] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const [countdown, setCountdown] = useState(3)
   const [isPaused, setIsPaused] = useState(false)
 
-  useEffect(() => {
-    authService.logout()
-      .then(() => setDone(true))
-      .catch(() => setDone(true))
+  const signOut = useCallback(async () => {
+    setError(null)
+    try {
+      await authService.logout()
+      setDone(true)
+    } catch (err) {
+      setError(getErrorMessage(err, 'The server could not be reached.'))
+    }
   }, [])
+
+  useEffect(() => {
+    signOut()
+  }, [signOut])
 
   useEffect(() => {
     if (!done || isPaused) return
@@ -43,20 +52,42 @@ export default function LogoutPage() {
         </div>
 
         <div className="space-y-2">
-          <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 text-xs font-semibold text-emerald-400">
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            <span>Session Closed</span>
-          </div>
-          <h1 className="text-2xl font-black tracking-tight text-white">
-            You Have Been Signed Out
-          </h1>
-          <p className="text-xs text-[#888] leading-relaxed">
-            Your CineMind session has been safely terminated. Your booked passes, loyalty tier cashback, and digital wallet balance remain securely stored.
-          </p>
+          {done ? (
+            <>
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 text-xs font-semibold text-emerald-400">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>Session Closed</span>
+              </div>
+              <h1 className="text-2xl font-black tracking-tight text-white">
+                You Have Been Signed Out
+              </h1>
+              <p className="text-xs text-[#888] leading-relaxed">
+                Your CineMind session has been safely terminated. Your booked passes, loyalty tier cashback, and digital wallet balance remain securely stored.
+              </p>
+            </>
+          ) : error ? (
+            <div role="alert" className="space-y-3">
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-red-500/15 border border-red-500/30 px-3 py-1 text-xs font-semibold text-red-400">
+                <AlertCircle className="h-3.5 w-3.5" />
+                <span>Still Signed In</span>
+              </div>
+              <h1 className="text-2xl font-black tracking-tight text-white">Sign-Out Failed</h1>
+              <p className="text-xs text-[#888] leading-relaxed">{error}</p>
+              <button
+                type="button"
+                onClick={signOut}
+                className="text-xs text-purple-400 hover:text-white underline font-medium transition"
+              >
+                Try Again
+              </button>
+            </div>
+          ) : (
+            <h1 className="text-2xl font-black tracking-tight text-white">Signing Out...</h1>
+          )}
         </div>
 
         {/* Option 1: Auto-Redirect Countdown Pill */}
-        <div className="transition-all">
+        {done && <div className="transition-all">
           {!isPaused ? (
             <div className="flex items-center justify-between rounded-xl bg-purple-950/25 border border-purple-500/30 px-3.5 py-2.5 text-xs text-purple-300">
               <div className="flex items-center gap-2">
@@ -91,7 +122,7 @@ export default function LogoutPage() {
               </button>
             </div>
           )}
-        </div>
+        </div>}
 
         <div className="pt-2 space-y-3">
           <Link

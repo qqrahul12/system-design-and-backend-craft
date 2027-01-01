@@ -1,20 +1,19 @@
 package com.skills.ai.concessions;
 
-import lombok.Builder;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 
-/**
- * Record representing an active gourmet concessions order placed by a theater patron.
- */
-@Builder
 public record ConcessionOrder(
         String orderId,
-        List<Map<String, Object>> items,
-        double totalAmount,
+        String userId,
+        List<Line> items,
+        BigDecimal totalAmount,
+        String paymentMethod,
         String deliverySeat,
-        String status, // "PREPARING", "READY_FOR_PICKUP", "DELIVERED_TO_SEAT"
+        String status, // PREPARING, PLATED, READY, OUT_FOR_DELIVERY, DELIVERED
         int estimatedMinutes,
         Instant createdAt
-) {}
+) {
+    public record Line(String id, String name, int quantity, BigDecimal price) {}
+}

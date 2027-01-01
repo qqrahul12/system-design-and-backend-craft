@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   TrendingUp,
   DollarSign,
@@ -17,6 +17,7 @@ import {
   UtensilsCrossed,
   Layers,
   ArrowUpRight,
+  ArrowDownRight,
   Zap,
   Calendar,
   X,
@@ -29,142 +30,76 @@ import {
   UserCheck,
   Crown,
 } from 'lucide-react'
-import { adminService, movieService, authService, remoteConfigService, hydrateRemoteConfig, SystemConfigDetail, Permissions, rbacPolicyEngine } from '@/services'
-import { Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import {
+  adminService,
+  getErrorMessage,
+  hydrateRemoteConfig,
+  movieService,
+  openLiveStream,
+  ORDER_EVENTS_PATH,
+  Permissions,
+  rbacPolicyEngine,
+  remoteConfigService,
+  SEAT_EVENTS_PATH,
+  type AdminAnalytics,
+  type Auditorium,
+  type BriefingHighlight,
+  type CircuitBreakerStatus,
+  type ConcessionOrder,
+  type ExecutiveBriefingResponse,
+  type Movie,
+  type SeatEvent,
+  type SystemConfigDetail,
+} from '@/services'
+import { AlertBanner, Toast, type ToastMessage } from '@/components/ui/AlertToast'
+import { Modal } from '@/components/ui/Modal'
 import { RbacAccessShield } from '@/components/ui/RbacAccessShield'
 import { AdminPromosTab } from '@/components/admin/AdminPromosTab'
-
-const API_BASE =
-  typeof window !== 'undefined'
-    ? (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080')
-    : 'http://localhost:8080'
-
-interface Movie {
-  id: number
-  title: string
-  genre: string
-  rating: number
-  year: number
-  releaseDate?: string
-  duration: string
-  price: number
-  aiPick: boolean
-  synopsis: string
-  suggestedSeats: string[]
-  posterUrl: string
-  auditorium: string
-  status: string
-  occupancyRate: number
-  showtimes: string
-  rottenTomatoes?: number
-  metacritic?: number
-  imdbRating?: number
-  criticConsensus?: string
-  topCriticQuote?: string
-}
-
-interface AnalyticsData {
-  kpis: {
-    totalGrossRevenue: number
-    grossChangePct: number
-    totalTicketsSold: number
-    ticketsChangePct: number
-    avgTicketPrice: number
-    circuitOccupancyRate: number
-    concessionsRevenue: number
-    fnbAttachRate: number
-    nowShowingCount: number
-    totalCatalogCount: number
-  }
-  dailyRevenue: Array<{
-    day: string
-    revenue: number
-    tickets: number
-    concessions: number
-  }>
-  genreTrends: Array<{
-    genre: string
-    share: number
-    growth: string
-    sentiment: number
-  }>
-  aiRecommendations: Array<{
-    id: string
-    type: string
-    title: string
-    severity: string
-    projectedLift: string
-    description: string
-    recommendedAction: string
-  }>
-  publicInsights?: {
-    source: string
-    verifiedAt: string
-    nationalIndustryBenchmarks: {
-      nationalAvgTicketPrice: number
-      nationalConcessionAttachRate: number
-      nationalYoYBoxOfficeGrowth: string
-      premiumLargeFormatShare: number
-      nationalRepeatViewingFactor: string
-    }
-    macroAudienceSentiment: {
-      sentimentIndex: number
-      inelasticPriceTolerance: string
-      keyAudienceTakeaway: string
-    }
-    publicGenreTrends: Array<{
-      genre: string
-      share: number
-      growth: string
-      sentiment: number
-    }>
-  }
-}
-
-interface BriefingHighlight {
-  category: string
-  headline: string
-  metric: string
-  badge?: string
-  detail: string
-  trend: 'positive' | 'action' | 'neutral'
-}
+import { useAuth } from '@/hooks/useAuth'
+import { youTubeEmbedUrl } from '@/lib/youtube'
 
 interface ExecutiveBriefing {
   title: string
-  circuitStatus?: string
-  aiConfidence?: string
+  circuitStatus?: string | null
+  aiConfidence?: string | null
   generatedAt?: string
   highlights: BriefingHighlight[]
   strategicTakeaway: string
   rawText?: string
 }
 
-function normalizeYouTubeEmbedUrl(url: string): string {
-  if (!url) return 'https://www.youtube.com/embed/zSWdZVtXT7E'
-  const trimmed = url.trim()
-  if (trimmed.includes('youtube.com/embed/')) return trimmed
-  const match = trimmed.match(/(?:watch\?v=|youtu\.be\/|youtube\.com\/shorts\/)([a-zA-Z0-9_-]{11})/)
-  if (match && match[1]) {
-    return `https://www.youtube.com/embed/${match[1]}`
-  }
-  return trimmed
+const usd = (value: number | null | undefined) =>
+  value == null
+    ? '—'
+    : `$${value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+
+/** Change against the previous period. Renders nothing when there is not enough history. */
+function TrendBadge({ changePct }: { changePct: number | null | undefined }) {
+  if (changePct == null) return null
+  const isUp = changePct >= 0
+  const Icon = isUp ? ArrowUpRight : ArrowDownRight
+  return (
+    <span className={`text-xs font-semibold flex items-center ${isUp ? 'text-emerald-400' : 'text-rose-400'}`}>
+      <Icon className="h-3 w-3" /> {isUp ? '+' : ''}
+      {changePct}%
+    </span>
+  )
 }
 
-function parseBriefingPayload(data: any): ExecutiveBriefing {
-  if (data && Array.isArray(data.highlights) && data.highlights.length > 0) {
+function parseBriefingPayload(data: ExecutiveBriefingResponse): ExecutiveBriefing {
+  if (data.highlights && data.highlights.length > 0) {
     return {
       title: data.title ?? 'CineMind Executive Operations Briefing',
-      circuitStatus: data.circuitStatus ?? 'CIRCUIT OPTIMAL',
-      aiConfidence: data.aiConfidence ?? '98.4%',
-      generatedAt: data.generatedAt ?? new Date().toLocaleTimeString(),
+      circuitStatus: data.circuitStatus,
+      aiConfidence: data.aiConfidence,
+      generatedAt: data.generatedAt,
       highlights: data.highlights,
       strategicTakeaway: data.strategicTakeaway ?? '',
       rawText: data.briefing ?? '',
     }
   }
 
-  const rawText: string = typeof data === 'string' ? data : (data?.briefing ?? '')
+  const rawText = data.briefing ?? ''
   const lines = rawText.split('\n').map((l) => l.trim()).filter(Boolean)
 
   let title = 'CineMind Executive Operations Briefing'
@@ -194,8 +129,8 @@ function parseBriefingPayload(data: any): ExecutiveBriefing {
             ? 'Sensory F&B Studio'
             : 'Yield & Operations',
           headline,
-          metric: metric || 'Target Met',
-          badge: isAction ? 'Action Required' : 'Optimal Pacing',
+          metric,
+          badge: isAction ? 'Action Required' : undefined,
           detail: cleanDetail,
           trend: isAction ? 'action' : 'positive',
         })
@@ -215,19 +150,40 @@ function parseBriefingPayload(data: any): ExecutiveBriefing {
 
   return {
     title,
-    circuitStatus: 'CIRCUIT OPTIMAL',
-    aiConfidence: '98.4%',
-    generatedAt: new Date().toLocaleTimeString(),
+    circuitStatus: data.circuitStatus,
+    aiConfidence: data.aiConfidence,
+    generatedAt: data.generatedAt,
     highlights,
     strategicTakeaway,
     rawText,
   }
 }
 
+const playChime = () => {
+  if (typeof window === 'undefined') return
+  try {
+    const AudioCtx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.frequency.setValueAtTime(659.25, ctx.currentTime)
+    osc.frequency.setValueAtTime(880, ctx.currentTime + 0.08)
+    gain.gain.setValueAtTime(0.04, ctx.currentTime)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.2)
+    osc.start(ctx.currentTime)
+    osc.stop(ctx.currentTime + 0.2)
+  } catch {
+    // Sound is optional
+  }
+}
+
 export default function AdminPage() {
   const [activeTab, setActiveTab] = useState<'overview' | 'catalog' | 'trends' | 'predictions' | 'config' | 'promos'>('overview')
   const [movies, setMovies] = useState<Movie[]>([])
-  const [analytics, setAnalytics] = useState<AnalyticsData | null>(null)
+  const [analytics, setAnalytics] = useState<AdminAnalytics | null>(null)
   const [remoteConfigs, setRemoteConfigs] = useState<SystemConfigDetail[]>([])
   const [isLoadingConfigs, setIsLoadingConfigs] = useState(false)
   const [editingConfigKey, setEditingConfigKey] = useState<string | null>(null)
@@ -243,225 +199,148 @@ export default function AdminPage() {
   const [isRegeneratingRecs, setIsRegeneratingRecs] = useState(false)
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const [copiedMemo, setCopiedMemo] = useState(false)
-  const [isSurgeActive, setIsSurgeActive] = useState<boolean>(false)
-  const [currentUser, setCurrentUser] = useState<any>(null)
-  const [isSwitchingPersona, setIsSwitchingPersona] = useState<boolean>(false)
-  const [circuitBreakerData, setCircuitBreakerData] = useState<{
-    circuitBreaker: string
-    state: string
-    provider: string
-    simulateFailure: boolean
-  } | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const { user: currentUser, isLoading: isLoadingAuth } = useAuth()
+  const [circuitBreakerData, setCircuitBreakerData] = useState<CircuitBreakerStatus | null>(null)
   const [isTogglingCircuitFailure, setIsTogglingCircuitFailure] = useState(false)
   const [liveTelemetryConnected, setLiveTelemetryConnected] = useState<boolean>(false)
-  const [liveEvents, setLiveEvents] = useState<Array<{ id: string; time: string; text: string; type: 'TICKET' | 'LOCK' | 'FNB' }>>([
-    {
-      id: 'init-1',
-      time: 'Just now',
-      text: 'Circuit Telemetry Online: 14 Screenings Active across 4 Auditoriums',
-      type: 'TICKET',
-    },
-  ])
-
-  const playChime = () => {
-    if (typeof window === 'undefined') return
-    try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
-      if (!AudioCtx) return
-      const ctx = new AudioCtx()
-      const osc = ctx.createOscillator()
-      const gain = ctx.createGain()
-      osc.connect(gain)
-      gain.connect(ctx.destination)
-      osc.frequency.setValueAtTime(659.25, ctx.currentTime)
-      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.08)
-      gain.gain.setValueAtTime(0.04, ctx.currentTime)
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.2)
-      osc.start(ctx.currentTime)
-      osc.stop(ctx.currentTime + 0.2)
-    } catch {}
-  }
+  const [liveEvents, setLiveEvents] = useState<Array<{ id: string; time: string; text: string }>>([])
 
   // Add Movie Form state
-  const [circuitAuditoriums, setCircuitAuditoriums] = useState<any[]>([])
+  const [circuitAuditoriums, setCircuitAuditoriums] = useState<Auditorium[]>([])
   const [newTitle, setNewTitle] = useState('')
   const [newGenre, setNewGenre] = useState('Sci-Fi')
-  const [newYear, setNewYear] = useState(2026)
-  const [newReleaseDate, setNewReleaseDate] = useState('2026-05-22')
+  const [newReleaseDate, setNewReleaseDate] = useState('')
   const [newDuration, setNewDuration] = useState('2h 20m')
   const [newPrice, setNewPrice] = useState(17.5)
   const [newAuditorium, setNewAuditorium] = useState('')
   const [newShowtimes, setNewShowtimes] = useState('1:00 PM, 4:30 PM, 8:00 PM')
   const [newSynopsis, setNewSynopsis] = useState('')
   const [newPosterUrl, setNewPosterUrl] = useState('https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=600&auto=format&fit=crop')
-  const [newTrailerUrl, setNewTrailerUrl] = useState('https://www.youtube.com/watch?v=zSWdZVtXT7E')
-  const [newDirector, setNewDirector] = useState('Denis Villeneuve')
-  const [newCast, setNewCast] = useState('Timothée Chalamet, Zendaya')
+  const [newTrailerUrl, setNewTrailerUrl] = useState('')
+  const [newDirector, setNewDirector] = useState('')
+  const [newCast, setNewCast] = useState('')
   const [newAgeRating, setNewAgeRating] = useState('PG-13')
 
-  const fetchData = async () => {
+  // Stable identity: the promotions tab loads its data from an effect that depends on this
+  const showNotice = useCallback(
+    (msg: string, type: 'success' | 'error' | 'warning' | 'info' = 'success', title?: string) => {
+      setToast({
+        type,
+        title: title || (type === 'success' ? 'Operation Completed' : type === 'error' ? 'Operation Failed' : type === 'warning' ? 'Attention' : 'Notice'),
+        message: msg,
+      })
+    },
+    []
+  )
+
+  const isAuthorized = rbacPolicyEngine.hasAnyPermission(currentUser, [
+    Permissions.ADMIN_ACCESS,
+    Permissions.VIEW_BOX_OFFICE,
+  ])
+
+  const fetchAnalytics = useCallback(async () => {
+    setAnalytics(await adminService.getAnalytics())
+  }, [])
+
+  const fetchCircuitBreakerStatus = useCallback(async () => {
+    setCircuitBreakerData(await adminService.getCircuitBreakerStatus())
+  }, [])
+
+  const fetchData = useCallback(async () => {
     setIsLoading(true)
-    try {
-      const [moviesData, analyticsData, authData, auditoriumsData, configsData] = await Promise.all([
-        movieService.getMovies().catch(() => []),
-        adminService.getAnalytics().catch(() => null),
-        authService.getCurrentUser().catch(() => null),
-        movieService.getAuditoriums().catch(() => []),
-        remoteConfigService.getDetailedConfigs().catch(() => []),
-      ])
+    const results = await Promise.allSettled([
+      movieService.getMovies().then(setMovies),
+      fetchAnalytics(),
+      movieService.getAuditoriums().then((list) => {
+        setCircuitAuditoriums(list)
+        setNewAuditorium((prev) => prev || (list[0]?.name ?? ''))
+      }),
+      fetchCircuitBreakerStatus(),
+    ])
+    // Whatever failed keeps its last known data
+    const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    setLoadError(failed ? getErrorMessage(failed.reason, 'Some studio data could not be loaded') : null)
+    setIsLoading(false)
+  }, [fetchAnalytics, fetchCircuitBreakerStatus])
 
-      if (moviesData) {
-        setMovies(moviesData as any)
-      }
-      if (analyticsData) {
-        setAnalytics(analyticsData as any)
-      }
-      if (authData) {
-        setCurrentUser(authData as any)
-      }
-      if (configsData && configsData.length > 0) {
-        setRemoteConfigs(configsData)
-      }
-      if (auditoriumsData && auditoriumsData.length > 0) {
-        setCircuitAuditoriums(auditoriumsData)
-        setNewAuditorium((prev) => prev || auditoriumsData[0].name)
-      }
-    } catch (err) {
-      console.warn('Backend offline, using fallback state', err)
-    } finally {
-      setIsLoading(false)
-    }
-  }
-
-  const switchToAdminPersona = async () => {
-    setIsSwitchingPersona(true)
-    try {
-      const u = await authService.switchRole('EXECUTIVE_ADMIN')
-      if (u) {
-        setCurrentUser(u as any)
-        showNotice(`Elevated session credentials to ${u.roleDisplayName || 'Executive Administrator'} (${u.fullName || u.name || 'Admin'})`, 'success', 'Persona Switched')
-      }
-    } catch {} finally {
-      setIsSwitchingPersona(false)
-    }
-  }
-
-  const fetchCircuitBreakerStatus = async () => {
-    try {
-      const data = await adminService.getCircuitBreakerStatus()
-      if (data) {
-        setCircuitBreakerData(data as any)
-      }
-    } catch (e) {
-      console.warn('Failed to fetch circuit breaker status:', e)
-    }
-  }
+  const refreshCircuitBreaker = () =>
+    fetchCircuitBreakerStatus().catch((err) =>
+      showNotice(getErrorMessage(err, 'The circuit breaker status could not be loaded'), 'error')
+    )
 
   const handleToggleCircuitFailure = async () => {
     setIsTogglingCircuitFailure(true)
     try {
       await adminService.toggleStripeFailure()
       await fetchCircuitBreakerStatus()
-    } catch (e) {
-      console.warn('Failed to toggle stripe failure:', e)
+    } catch (err) {
+      showNotice(getErrorMessage(err, 'The failure simulation could not be changed'), 'error')
     } finally {
       setIsTogglingCircuitFailure(false)
     }
   }
 
+  const analyticsTimer = useRef<ReturnType<typeof setTimeout>>()
+
   useEffect(() => {
+    if (!isAuthorized) return
     fetchData()
-    fetchCircuitBreakerStatus()
 
-    let seatSource: EventSource | null = null
-    let orderSource: EventSource | null = null
-
-    try {
-      seatSource = new EventSource(`${API_BASE}/api/v1/tickets/seats/stream`)
-      seatSource.onopen = () => setLiveTelemetryConnected(true)
-      seatSource.addEventListener('seat-update', (e) => {
-        try {
-          const payload = JSON.parse(e.data)
-          if (!payload) return
-
-          if (payload.event === 'TICKET_ISSUED') {
-            const seatsCount = Array.isArray(payload.seats) ? payload.seats.length : 1
-            const revGain = seatsCount * 19.50
-            setAnalytics((prev) => {
-              if (!prev) return prev
-              return {
-                ...prev,
-                kpis: {
-                  ...prev.kpis,
-                  totalTicketsSold: prev.kpis.totalTicketsSold + seatsCount,
-                  totalGrossRevenue: Math.round((prev.kpis.totalGrossRevenue + revGain) * 100) / 100,
-                },
-              }
-            })
-            setLiveEvents((prev) => [
-              {
-                id: Math.random().toString(),
-                time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-                text: `🎟️ Admissions: ${seatsCount} Ticket(s) Issued for "${payload.movieTitle || 'Screening'}" (+ $${revGain.toFixed(2)})`,
-                type: 'TICKET',
-              },
-              ...prev.slice(0, 7),
-            ])
-            playChime()
-          } else if (payload.event === 'LOCK_ACQUIRED') {
-            const seatsCount = Array.isArray(payload.seats) ? payload.seats.length : 1
-            setLiveEvents((prev) => [
-              {
-                id: Math.random().toString(),
-                time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-                text: `⚡ Live Demand Hold: ${seatsCount} seat(s) held in "${payload.movieTitle || 'Screening'}"`,
-                type: 'LOCK',
-              },
-              ...prev.slice(0, 7),
-            ])
-          }
-        } catch {}
-      })
-      seatSource.onerror = () => setLiveTelemetryConnected(false)
-    } catch {
-      setLiveTelemetryConnected(false)
+    // Totals come from the server, so an event only triggers a refresh. Bursts share one request.
+    const refreshSoon = () => {
+      clearTimeout(analyticsTimer.current)
+      analyticsTimer.current = setTimeout(() => fetchAnalytics().catch(() => {}), 1500)
     }
+    const addEvent = (text: string) =>
+      setLiveEvents((prev) => [
+        {
+          id: `${Date.now()}-${Math.random()}`,
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          text,
+        },
+        ...prev.slice(0, 7),
+      ])
 
-    try {
-      orderSource = new EventSource(`${API_BASE}/api/v1/concessions/orders/stream`)
-      orderSource.addEventListener('order-update', (e) => {
-        try {
-          const order = JSON.parse(e.data)
-          if (order) {
-            setAnalytics((prev) => {
-              if (!prev) return prev
-              return {
-                ...prev,
-                kpis: {
-                  ...prev.kpis,
-                  concessionsRevenue: Math.round((prev.kpis.concessionsRevenue + (order.totalAmount || 18.0)) * 100) / 100,
-                },
-              }
-            })
-            setLiveEvents((prev) => [
-              {
-                id: Math.random().toString(),
-                time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-                text: `🍿 Concessions: Order ${order.orderId} status "${order.status}" for seat ${order.deliverySeat}`,
-                type: 'FNB',
-              },
-              ...prev.slice(0, 7),
-            ])
-          }
-        } catch {}
-      })
-    } catch {}
+    const seatSource = openLiveStream(SEAT_EVENTS_PATH)
+    seatSource.onopen = () => setLiveTelemetryConnected(true)
+    seatSource.onerror = () => setLiveTelemetryConnected(false)
+    seatSource.onresume = refreshSoon
+    seatSource.addEventListener('seat-update', (e: MessageEvent) => {
+      try {
+        const payload = JSON.parse(e.data) as SeatEvent
+        const seats = payload.seats?.length ?? 0
+        const title = payload.movieTitle || 'a screening'
+        if (payload.event === 'TICKET_ISSUED') {
+          addEvent(`🎟️ Admissions: ${seats} seat(s) sold for "${title}"`)
+          playChime()
+          refreshSoon()
+        } else if (payload.event === 'LOCK_ACQUIRED') {
+          addEvent(`⚡ Live Demand Hold: ${seats} seat(s) held in "${title}"`)
+        }
+      } catch {
+        // Ignore a malformed event
+      }
+    })
+
+    const orderSource = openLiveStream(ORDER_EVENTS_PATH)
+    orderSource.addEventListener('order-update', (e: MessageEvent) => {
+      try {
+        const order = JSON.parse(e.data) as ConcessionOrder
+        addEvent(`🍿 Concessions: Order ${order.orderId} status "${order.status}" for seat ${order.deliverySeat}`)
+        refreshSoon()
+      } catch {
+        // Ignore a malformed event
+      }
+    })
 
     return () => {
-      if (seatSource) seatSource.close()
-      if (orderSource) orderSource.close()
+      clearTimeout(analyticsTimer.current)
+      seatSource.close()
+      orderSource.close()
+      setLiveTelemetryConnected(false)
     }
-  }, [])
+  }, [isAuthorized, fetchData, fetchAnalytics])
 
   const handleAiDraft = async () => {
     if (!newTitle.trim()) {
@@ -473,11 +352,11 @@ export default function AdminPage() {
       const drafted = await movieService.aiDraft(newTitle, newGenre)
       if (drafted) {
         setNewGenre(drafted.genre || newGenre)
-        setNewDuration(drafted.duration || '2h 15m')
-        setNewPrice(drafted.price || 16.5)
+        setNewDuration(drafted.duration || newDuration)
+        setNewPrice(drafted.price || newPrice)
         setNewSynopsis(drafted.synopsis || '')
-        setNewAuditorium(drafted.auditorium || (circuitAuditoriums[0]?.name ?? ''))
-        setNewShowtimes(drafted.showtimes || '1:00 PM, 4:30 PM, 8:00 PM')
+        setNewAuditorium(drafted.auditorium || newAuditorium)
+        setNewShowtimes(drafted.showtimes || newShowtimes)
         if (drafted.trailerUrl) setNewTrailerUrl(drafted.trailerUrl)
         if (drafted.director) setNewDirector(drafted.director)
         if (drafted.cast) setNewCast(drafted.cast)
@@ -485,9 +364,7 @@ export default function AdminPage() {
         showNotice(`AI draft generated for "${newTitle}"!`, 'success', 'Draft Ready')
       }
     } catch (err: unknown) {
-      console.error('Drafting failed', err)
-      const errorMsg = err instanceof Error ? err.message : 'AI drafting service unavailable'
-      showNotice(`Failed to draft metadata: ${errorMsg}`, 'error', 'AI Drafting Error')
+      showNotice(getErrorMessage(err, 'The AI drafting service is unavailable'), 'error', 'AI Drafting Error')
     } finally {
       setIsDrafting(false)
     }
@@ -495,44 +372,40 @@ export default function AdminPage() {
 
   const handleCreateMovie = async (e: React.FormEvent) => {
     e.preventDefault()
-    const derivedYear = newReleaseDate ? new Date(newReleaseDate).getFullYear() : Number(newYear)
+    const trailerUrl = youTubeEmbedUrl(newTrailerUrl)
+    if (newTrailerUrl.trim() && !trailerUrl) {
+      showNotice('The trailer must be a YouTube link.', 'warning', 'Check the Trailer')
+      return
+    }
     const payload = {
       title: newTitle,
       genre: newGenre,
-      year: derivedYear,
+      year: Number(newReleaseDate.slice(0, 4)),
       releaseDate: newReleaseDate,
       duration: newDuration,
       price: Number(newPrice),
-      rating: 4.8,
-      aiPick: true,
-      synopsis: newSynopsis || 'A visually spectacular theatrical presentation.',
-      suggestedSeats: ['C3', 'C4'],
+      aiPick: false,
+      synopsis: newSynopsis,
+      suggestedSeats: [],
       auditorium: newAuditorium,
       status: 'NOW_SHOWING',
-      occupancyRate: 85,
       showtimes: newShowtimes,
       posterUrl: newPosterUrl,
-      trailerUrl: normalizeYouTubeEmbedUrl(newTrailerUrl),
-      director: newDirector || 'Visionary Director',
-      cast: newCast || 'Leading Ensemble',
-      ageRating: newAgeRating || 'PG-13',
+      trailerUrl: trailerUrl ?? undefined,
+      director: newDirector.trim() || undefined,
+      cast: newCast.trim() || undefined,
+      ageRating: newAgeRating,
     }
 
     try {
       const created = await movieService.createMovie(payload)
-      if (created) {
-        setMovies((prev) => [...prev, created as any])
-        setIsAddModalOpen(false)
-        resetForm()
-        showNotice(`🎬 Movie "${created.title}" successfully added to catalog!`)
-      }
-    } catch {
-      // Offline local append
-      const localMovie = { ...payload, id: Date.now() }
-      setMovies((prev) => [...prev, localMovie])
+      setMovies((prev) => [...prev, created])
       setIsAddModalOpen(false)
       resetForm()
-      showNotice(`🎬 Movie "${localMovie.title}" added to local catalog!`)
+      showNotice(`🎬 Movie "${created.title}" successfully added to catalog!`)
+    } catch (err) {
+      // The form stays open with everything that was typed
+      showNotice(getErrorMessage(err, 'The movie could not be added'), 'error')
     }
   }
 
@@ -544,23 +417,17 @@ export default function AdminPage() {
       await movieService.deleteMovie(id)
       setMovies((prev) => prev.filter((m) => m.id !== id))
       showNotice(`🗑️ Movie "${title}" removed from catalog.`)
-    } catch {
-      setMovies((prev) => prev.filter((m) => m.id !== id))
-      showNotice(`🗑️ Movie "${title}" removed from local catalog.`)
+    } catch (err) {
+      showNotice(getErrorMessage(err, `"${title}" could not be removed`), 'error')
     }
   }
 
   const handleGenerateBriefing = async () => {
     setIsBriefingLoading(true)
     try {
-      const data = await adminService.generateBriefing()
-      if (data) {
-        setBriefing(parseBriefingPayload(data))
-      } else {
-        setBriefing(parseBriefingPayload(null))
-      }
-    } catch {
-      setBriefing(parseBriefingPayload(null))
+      setBriefing(parseBriefingPayload(await adminService.generateBriefing()))
+    } catch (err) {
+      showNotice(getErrorMessage(err, 'The briefing could not be generated'), 'error')
     } finally {
       setIsBriefingLoading(false)
     }
@@ -570,16 +437,10 @@ export default function AdminPage() {
     setIsRegeneratingRecs(true)
     try {
       const recs = await adminService.generateRecommendations()
-      if (recs && Array.isArray(recs) && recs.length > 0) {
-        setAnalytics((prev: any) => (prev ? { ...prev, aiRecommendations: recs } : prev))
-        showNotice('✨ Autonomous Yield Agent formulated 4 dynamic directives from live telemetry!', 'success', 'Directives Generated')
-      } else {
-        await fetchData()
-        showNotice('Live directives recalculated successfully.', 'success')
-      }
-    } catch {
-      await fetchData()
-      showNotice('Calculated operational recommendations from live metrics.', 'info')
+      setAnalytics((prev) => (prev ? { ...prev, aiRecommendations: recs } : prev))
+      showNotice(`The yield agent returned ${recs.length} directive${recs.length === 1 ? '' : 's'}.`, 'success', 'Directives Generated')
+    } catch (err) {
+      showNotice(getErrorMessage(err, 'The directives could not be generated'), 'error')
     } finally {
       setIsRegeneratingRecs(false)
     }
@@ -588,10 +449,9 @@ export default function AdminPage() {
   const fetchDetailedConfigs = async () => {
     setIsLoadingConfigs(true)
     try {
-      const details = await remoteConfigService.getDetailedConfigs()
-      if (details) setRemoteConfigs(details)
+      setRemoteConfigs(await remoteConfigService.getDetailedConfigs())
     } catch (err) {
-      console.warn('Failed to fetch detailed remote configs', err)
+      showNotice(getErrorMessage(err, 'The configuration could not be loaded'), 'error')
     } finally {
       setIsLoadingConfigs(false)
     }
@@ -604,9 +464,9 @@ export default function AdminPage() {
       setRemoteConfigs((prev) => prev.map((c) => (c.configKey === key ? updated : c)))
       setEditingConfigKey(null)
       await hydrateRemoteConfig()
-      showNotice(`⚙️ Config "${key}" updated live in PostgreSQL SSOT & evicted from Redis!`, 'success', 'Remote Config Updated')
-    } catch (err: any) {
-      showNotice(`Failed to update config: ${err?.message || 'Unauthorized'}`, 'error', 'Update Failed')
+      showNotice(`⚙️ Config "${key}" updated.`, 'success', 'Remote Config Updated')
+    } catch (err) {
+      showNotice(getErrorMessage(err, `"${key}" could not be updated`), 'error', 'Update Failed')
     } finally {
       setIsUpdatingConfig(false)
     }
@@ -619,7 +479,7 @@ export default function AdminPage() {
 
   const handleCopyBriefing = () => {
     if (!briefing) return
-    const text = `${briefing.title}\nStatus: ${briefing.circuitStatus}\n\n` +
+    const text = `${briefing.title}\n${briefing.circuitStatus ? `Status: ${briefing.circuitStatus}\n` : ''}\n` +
       briefing.highlights.map((h) => `• [${h.category}] ${h.headline}: ${h.metric}\n  ${h.detail}`).join('\n\n') +
       `\n\nStrategic Takeaway:\n${briefing.strategicTakeaway}`
     navigator.clipboard?.writeText(text)
@@ -628,33 +488,22 @@ export default function AdminPage() {
     setTimeout(() => setCopiedMemo(false), 3000)
   }
 
-  const showNotice = (
-    msg: string,
-    type: 'success' | 'error' | 'warning' | 'info' = 'success',
-    title?: string
-  ) => {
-    setToast({
-      type,
-      title: title || (type === 'success' ? 'Operation Completed' : type === 'error' ? 'Operation Failed' : type === 'warning' ? 'Attention' : 'Notice'),
-      message: msg,
-    })
-  }
-
   const resetForm = () => {
     setNewTitle('')
     setNewGenre('Sci-Fi')
-    setNewYear(2026)
-    setNewReleaseDate('2026-05-22')
+    setNewReleaseDate('')
     setNewDuration('2h 20m')
     setNewPrice(17.5)
     setNewSynopsis('')
     setNewAuditorium(circuitAuditoriums[0]?.name ?? '')
     setNewShowtimes('1:00 PM, 4:30 PM, 8:00 PM')
-    setNewTrailerUrl('https://www.youtube.com/watch?v=zSWdZVtXT7E')
-    setNewDirector('Denis Villeneuve')
-    setNewCast('Timothée Chalamet, Zendaya')
+    setNewTrailerUrl('')
+    setNewDirector('')
+    setNewCast('')
     setNewAgeRating('PG-13')
   }
+
+  const trailerPreview = youTubeEmbedUrl(newTrailerUrl)
 
   const filteredMovies = movies.filter((m) => {
     const matchesSearch =
@@ -664,12 +513,9 @@ export default function AdminPage() {
     return matchesSearch && matchesGenre
   })
 
-  // Permission-Based Access Control (PBAC): Check ADMIN_ACCESS or VIEW_BOX_OFFICE permissions
-  const isAuthorized = Boolean(
-    currentUser && currentUser.isAuthenticated && (
-      rbacPolicyEngine.hasAnyPermission(currentUser, [Permissions.ADMIN_ACCESS, Permissions.VIEW_BOX_OFFICE])
-    )
-  )
+  if (isLoadingAuth) {
+    return <div className="p-12 text-center text-zinc-500">Loading Executive Studio...</div>
+  }
 
   if (!isAuthorized) {
     return (
@@ -682,7 +528,6 @@ export default function AdminPage() {
           requiredPermissions={[Permissions.ADMIN_ACCESS, Permissions.VIEW_BOX_OFFICE]}
           currentUser={currentUser}
           description="Access to Circuit Executive Operations, Yield Multipliers, APM Telemetry, and Circuit Analytics requires ADMIN_ACCESS or VIEW_BOX_OFFICE permissions."
-          onRoleSwitched={switchToAdminPersona}
         />
       </div>
     )
@@ -698,13 +543,15 @@ export default function AdminPage() {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-2.5 rounded-2xl border border-purple-500/30 bg-purple-950/20 text-xs">
           <div className="flex items-center gap-2 text-purple-300 font-semibold">
             <ShieldCheck className="h-4 w-4 text-purple-400" />
-            <span>Verified Executive Session: <strong>{currentUser?.fullName || currentUser?.name || 'Circuit Executive'}</strong> ({currentUser?.membershipTier || currentUser?.roleDisplayName || 'Executive Operations'}) • Clearance Level 5</span>
+            <span>Verified Executive Session: <strong>{currentUser?.fullName || currentUser?.name || 'Circuit Executive'}</strong> ({currentUser?.membershipTier || currentUser?.roleDisplayName || 'Executive Operations'})</span>
           </div>
           <span className="font-mono text-[11px] text-zinc-400 bg-zinc-900/80 px-2 py-0.5 rounded border border-zinc-800 self-start sm:self-auto">
             PBAC: {currentUser?.roleDisplayName || 'EXECUTIVE_CLEARANCE'}
           </span>
         </div>
       )}
+
+      {loadError && <AlertBanner type="error" title="Executive Studio" message={loadError} />}
 
       {/* Header */}
       <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
@@ -754,13 +601,20 @@ export default function AdminPage() {
               <div>
                 <div className="flex items-center gap-2">
                   <h3 className="text-lg font-bold text-white tracking-tight">{briefing.title}</h3>
-                  <span className="rounded-full bg-emerald-500/20 border border-emerald-500/40 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400 flex items-center gap-1.5">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    {briefing.circuitStatus ?? 'CIRCUIT OPTIMAL'}
-                  </span>
+                  {briefing.circuitStatus && (
+                    <span className="rounded-full bg-emerald-500/20 border border-emerald-500/40 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400">
+                      {briefing.circuitStatus}
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Real-Time AI Operational Memo • AI Confidence {briefing.aiConfidence ?? '98.4%'} • {briefing.generatedAt ?? 'Just now'}
+                  {[
+                    'AI Operational Memo',
+                    briefing.aiConfidence && `AI Confidence ${briefing.aiConfidence}`,
+                    briefing.generatedAt,
+                  ]
+                    .filter(Boolean)
+                    .join(' • ')}
                 </p>
               </div>
             </div>
@@ -777,6 +631,7 @@ export default function AdminPage() {
               <button
                 onClick={() => setBriefing(null)}
                 className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white transition-colors"
+                aria-label="Dismiss memo"
                 title="Dismiss Memo"
               >
                 <X className="h-4 w-4" />
@@ -833,7 +688,7 @@ export default function AdminPage() {
         </div>
       )}
 
-      {/* Live Circuit Telemetry & Dynamic Yield Surge Control Strip */}
+      {/* Live Circuit Telemetry Strip */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3 shadow-xl backdrop-blur-md">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
           <div className="flex items-center gap-2.5">
@@ -857,53 +712,20 @@ export default function AdminPage() {
                       liveTelemetryConnected ? 'bg-emerald-400 animate-ping' : 'bg-zinc-500'
                     }`}
                   />
-                  {liveTelemetryConnected ? 'SSE Mesh Active' : 'Polling'}
+                  {liveTelemetryConnected ? 'Live' : 'Offline'}
                 </span>
               </div>
               <p className="text-[11px] text-zinc-400 font-mono">
-                Circuit Occupancy: {analytics?.kpis?.circuitOccupancyRate ? `${analytics.kpis.circuitOccupancyRate.toFixed(1)}%` : 'Active'} • Topline: {analytics?.kpis?.totalGrossRevenue ? `$${analytics.kpis.totalGrossRevenue.toLocaleString()}` : '$0'}
+                Circuit Occupancy: {analytics?.kpis?.circuitOccupancyRate != null ? `${analytics.kpis.circuitOccupancyRate.toFixed(1)}%` : '—'} • Topline: {analytics?.kpis?.totalGrossRevenue != null ? `$${analytics.kpis.totalGrossRevenue.toLocaleString()}` : '—'}
               </p>
             </div>
-          </div>
-
-          {/* Dynamic Yield Surge Switch */}
-          <div className="flex items-center gap-3">
-            <div className="text-right">
-              <p className="text-xs font-bold text-white">Dynamic Yield Surge (+ $2.50)</p>
-              <p className="text-[10px] text-amber-400 font-mono">
-                {isSurgeActive 
-                  ? `⚡ Active (+${(analytics?.kpis?.totalGrossRevenue ? Math.round(analytics.kpis.totalGrossRevenue * 0.12) : 3450).toLocaleString()} Projected Lift)` 
-                  : 'Muted (Standard Rates)'}
-              </p>
-            </div>
-            <button
-              onClick={() => {
-                const next = !isSurgeActive
-                setIsSurgeActive(next)
-                const lift = analytics?.kpis?.totalGrossRevenue ? Math.round(analytics.kpis.totalGrossRevenue * 0.12) : 3450
-                showNotice(
-                  next
-                    ? `⚡ AI Dynamic Surge (+ $2.50) activated on Screen 1 & Screen 4 peak slots! (+$${lift.toLocaleString()} lift)`
-                    : 'Standard pricing restored across all screens.'
-                )
-                playChime()
-              }}
-              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                isSurgeActive ? 'bg-amber-500' : 'bg-zinc-800'
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                  isSurgeActive ? 'translate-x-6' : 'translate-x-1'
-                }`}
-              />
-            </button>
           </div>
         </div>
 
         {/* Live Event Ticker */}
         <div className="flex items-center gap-2 overflow-x-auto py-1 text-xs">
           <span className="text-[10px] uppercase font-bold text-zinc-500 font-mono shrink-0">Live Feed:</span>
+          {liveEvents.length === 0 && <span className="text-zinc-500 text-[11px]">Waiting for activity</span>}
           {liveEvents.slice(0, 3).map((ev) => (
             <div
               key={ev.id}
@@ -963,7 +785,7 @@ export default function AdminPage() {
           }`}
         >
           <Zap className="h-4 w-4 text-amber-400" />
-          Predictive AI Engine (4)
+          Predictive AI Engine ({analytics?.aiRecommendations?.length ?? 0})
         </button>
 
         <button
@@ -1020,11 +842,9 @@ export default function AdminPage() {
               </div>
               <div className="mt-4 flex items-baseline gap-2">
                 <span className="text-3xl font-extrabold text-white">
-                  ${(analytics?.kpis?.totalGrossRevenue ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {usd(analytics?.kpis?.totalGrossRevenue)}
                 </span>
-                <span className="text-xs font-semibold text-emerald-400 flex items-center">
-                  <ArrowUpRight className="h-3 w-3" /> +{analytics?.kpis?.grossChangePct ?? 0}%
-                </span>
+                <TrendBadge changePct={analytics?.kpis?.grossChangePct} />
               </div>
               <p className="mt-1 text-xs text-zinc-500">Trailing 7-day circuit revenue</p>
             </div>
@@ -1036,13 +856,11 @@ export default function AdminPage() {
               </div>
               <div className="mt-4 flex items-baseline gap-2">
                 <span className="text-3xl font-extrabold text-white">
-                  {(analytics?.kpis?.totalTicketsSold ?? 0).toLocaleString()}
+                  {analytics?.kpis?.totalTicketsSold?.toLocaleString() ?? '—'}
                 </span>
-                <span className="text-xs font-semibold text-emerald-400 flex items-center">
-                  <ArrowUpRight className="h-3 w-3" /> +{analytics?.kpis?.ticketsChangePct ?? 0}%
-                </span>
+                <TrendBadge changePct={analytics?.kpis?.ticketsChangePct} />
               </div>
-              <p className="mt-1 text-xs text-zinc-500">Avg ticket price: ${(analytics?.kpis?.avgTicketPrice ?? 0).toFixed(2)}</p>
+              <p className="mt-1 text-xs text-zinc-500">Avg ticket price: {usd(analytics?.kpis?.avgTicketPrice)}</p>
             </div>
 
             <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6">
@@ -1052,7 +870,7 @@ export default function AdminPage() {
               </div>
               <div className="mt-4 flex items-baseline gap-2">
                 <span className="text-3xl font-extrabold text-white">
-                  {analytics?.kpis?.circuitOccupancyRate ?? 0}%
+                  {analytics?.kpis?.circuitOccupancyRate ?? '—'}%
                 </span>
                 <span className="text-xs font-semibold text-amber-400">Capacity Rate</span>
               </div>
@@ -1071,10 +889,10 @@ export default function AdminPage() {
               </div>
               <div className="mt-4 flex items-baseline gap-2">
                 <span className="text-3xl font-extrabold text-white">
-                  ${(analytics?.kpis?.concessionsRevenue ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {usd(analytics?.kpis?.concessionsRevenue)}
                 </span>
                 <span className="text-xs font-semibold text-purple-400">
-                  {analytics?.kpis?.fnbAttachRate ?? 0}% attach
+                  {analytics?.kpis?.fnbAttachRate ?? '—'}% attach
                 </span>
               </div>
               <p className="mt-1 text-xs text-zinc-500">Concessions sales from database</p>
@@ -1145,37 +963,31 @@ export default function AdminPage() {
             {circuitAuditoriums.map((scr) => {
               const matchingMovies = movies.filter(
                 (m) =>
-                  m.auditorium === scr.name ||
-                  m.auditorium?.toLowerCase().includes(scr.format?.toLowerCase() || '')
+                  m.auditorium === scr.name
               )
               const titles = matchingMovies.map((m) => m.title).slice(0, 2).join(', ') || 'No current screenings'
-              const avgOcc =
-                matchingMovies.length > 0
-                  ? Math.round(
-                      matchingMovies.reduce((acc, m) => acc + (m.occupancyRate ?? 80), 0) /
-                        matchingMovies.length
-                    )
-                  : (analytics?.kpis?.circuitOccupancyRate ?? 0)
+              const rates = matchingMovies.flatMap((m) => (m.occupancyRate == null ? [] : [m.occupancyRate]))
+              const avgOcc = rates.length > 0 ? Math.round(rates.reduce((acc, r) => acc + r, 0) / rates.length) : null
 
               return (
                 <div key={scr.id} className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-purple-400 uppercase">{scr.name}</span>
                     <span className="rounded bg-emerald-500/10 px-2 py-0.5 text-xs font-bold text-emerald-400">
-                      {avgOcc}% PEAK
+                      {avgOcc === null ? 'NO DATA' : `${avgOcc}% AVG`}
                     </span>
                   </div>
                   <h4 className="mt-2 text-base font-bold text-white">{scr.format}</h4>
                   <p className="mt-1 truncate text-xs text-zinc-400">Showing: {titles}</p>
                   {scr.perk && <p className="mt-1 truncate text-[10px] text-zinc-500">{scr.perk}</p>}
                   <div className="mt-4 flex items-center justify-between text-xs text-zinc-300">
-                    <span>Capacity: {scr.capacity} Seats</span>
-                    <span>{avgOcc}% Occupancy</span>
+                    <span>{matchingMovies.length} title{matchingMovies.length === 1 ? '' : 's'}</span>
+                    <span>{avgOcc === null ? '—' : `${avgOcc}%`} Occupancy</span>
                   </div>
                   <div className="mt-2 h-2 w-full rounded-full bg-zinc-800">
                     <div
                       className="h-full rounded-full bg-emerald-500"
-                      style={{ width: `${Math.min(100, avgOcc)}%` }}
+                      style={{ width: `${Math.min(100, avgOcc ?? 0)}%` }}
                     />
                   </div>
                 </div>
@@ -1206,18 +1018,19 @@ export default function AdminPage() {
                         ? 'bg-amber-950/60 text-amber-300 border-amber-600/40'
                         : 'bg-emerald-950/60 text-emerald-300 border-emerald-600/40'
                     }`}>
-                      State: {circuitBreakerData?.state ?? 'CLOSED'}
+                      State: {circuitBreakerData?.state ?? 'UNKNOWN'}
                     </span>
                   </div>
                   <p className="text-xs text-zinc-400">
-                    Adapting <span className="font-mono text-zinc-300">{circuitBreakerData?.provider ?? 'STRIPE (payment-service)'}</span> via Adapter & Circuit Breaker patterns.
+                    Adapting <span className="font-mono text-zinc-300">{circuitBreakerData?.provider ?? 'the payment gateway'}</span> via Adapter & Circuit Breaker patterns.
                   </p>
                 </div>
               </div>
 
               <div className="flex items-center gap-3">
                 <button
-                  onClick={fetchCircuitBreakerStatus}
+                  aria-label="Refresh circuit breaker status"
+                  onClick={refreshCircuitBreaker}
                   className="p-2 rounded-xl bg-zinc-800 text-zinc-400 hover:text-white transition"
                   title="Refresh Circuit Breaker Metrics"
                 >
@@ -1254,7 +1067,7 @@ export default function AdminPage() {
                 <p className={`font-mono mt-1 font-semibold ${
                   circuitBreakerData?.simulateFailure ? 'text-rose-400' : 'text-emerald-400'
                 }`}>
-                  {circuitBreakerData?.simulateFailure ? '⚠️ INJECTING LATENCY / TIMEOUT' : '✓ HEALTHY (AUTO-RECOVERY ARMED)'}
+                  {!circuitBreakerData ? 'Unknown' : circuitBreakerData.simulateFailure ? '⚠️ SIMULATING FAILURE' : circuitBreakerData.state === 'CLOSED' ? '✓ HEALTHY' : circuitBreakerData.state}
                 </p>
               </div>
             </div>
@@ -1271,6 +1084,7 @@ export default function AdminPage() {
               <Search className="absolute left-3.5 top-3 h-4 w-4 text-zinc-400" />
               <input
                 type="text"
+                aria-label="Search movies"
                 placeholder="Search movies by title or genre..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -1280,6 +1094,7 @@ export default function AdminPage() {
 
             <div className="flex items-center gap-3">
               <select
+                aria-label="Genre"
                 value={selectedGenre}
                 onChange={(e) => setSelectedGenre(e.target.value)}
                 className="rounded-xl border border-zinc-800 bg-zinc-900 py-2.5 px-4 text-xs font-semibold text-white focus:border-purple-500 focus:outline-none"
@@ -1361,19 +1176,19 @@ export default function AdminPage() {
                           ★ {movie.rating}
                         </span>
                         <div className="flex items-center gap-1.5 text-[10px]">
-                          <span className="text-rose-400 font-semibold" title="Rotten Tomatoes">🍅 {movie.rottenTomatoes ?? 88}%</span>
-                          <span className="text-indigo-400 font-semibold font-mono" title="Metacritic">M:{movie.metacritic ?? 80}</span>
+                          <span className="text-rose-400 font-semibold" title="Rotten Tomatoes">🍅 {movie.rottenTomatoes ?? '—'}%</span>
+                          <span className="text-indigo-400 font-semibold font-mono" title="Metacritic">M:{movie.metacritic ?? '—'}</span>
                         </div>
                       </div>
                     </td>
 
                     <td className="py-4 px-4">
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-zinc-200">{movie.occupancyRate ?? 85}%</span>
+                        <span className="text-xs font-semibold text-zinc-200">{movie.occupancyRate ?? '—'}%</span>
                         <div className="w-16 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
                           <div
                             className="h-full bg-gradient-to-r from-purple-500 to-indigo-400"
-                            style={{ width: `${movie.occupancyRate ?? 85}%` }}
+                            style={{ width: `${movie.occupancyRate ?? 0}%` }}
                           />
                         </div>
                       </div>
@@ -1395,6 +1210,7 @@ export default function AdminPage() {
                       <button
                         onClick={() => handleDeleteMovie(movie.id, movie.title)}
                         className="rounded-lg p-2 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-400 transition"
+                        aria-label={`Delete ${movie.title}`}
                         title="Delete Movie"
                       >
                         <Trash2 className="h-4 w-4" />
@@ -1431,37 +1247,29 @@ export default function AdminPage() {
           </div>
 
           {/* National Industry Benchmarks vs CineMind */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-1">
               <span className="text-xs text-zinc-400">National Industry Avg Ticket</span>
               <div className="text-2xl font-black text-white">
-                {analytics?.publicInsights?.nationalIndustryBenchmarks?.nationalAvgTicketPrice != null
-                  ? `$${analytics.publicInsights.nationalIndustryBenchmarks.nationalAvgTicketPrice.toFixed(2)}`
+                {analytics?.publicInsights?.nationalIndustryBenchmarks?.avgTicketPrice != null
+                  ? `$${analytics.publicInsights.nationalIndustryBenchmarks.avgTicketPrice.toFixed(2)}`
                   : '—'}
               </div>
               <p className="text-[10px] text-zinc-500">
-                CineMind Premium Avg: ${(analytics?.kpis?.avgTicketPrice ?? 0).toFixed(2)}
+                CineMind Premium Avg: {usd(analytics?.kpis?.avgTicketPrice)}
               </p>
             </div>
 
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-1">
               <span className="text-xs text-zinc-400">National Concession Attach</span>
               <div className="text-2xl font-black text-amber-400">
-                {analytics?.publicInsights?.nationalIndustryBenchmarks?.nationalConcessionAttachRate != null
-                  ? `${analytics.publicInsights.nationalIndustryBenchmarks.nationalConcessionAttachRate}%`
+                {analytics?.publicInsights?.nationalIndustryBenchmarks?.concessionAttachRate != null
+                  ? `${analytics.publicInsights.nationalIndustryBenchmarks.concessionAttachRate}%`
                   : '—'}
               </div>
               <p className="text-[10px] text-zinc-500">
-                CineMind Attach: {analytics?.kpis?.fnbAttachRate ?? 0}%
+                CineMind Attach: {analytics?.kpis?.fnbAttachRate ?? '—'}%
               </p>
-            </div>
-
-            <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-1">
-              <span className="text-xs text-zinc-400">National YoY Box Office Lift</span>
-              <div className="text-2xl font-black text-emerald-400">
-                {analytics?.publicInsights?.nationalIndustryBenchmarks?.nationalYoYBoxOfficeGrowth ?? '—'}
-              </div>
-              <p className="text-[10px] text-zinc-500">Trailing cinema circuit benchmark</p>
             </div>
           </div>
 
@@ -1486,7 +1294,7 @@ export default function AdminPage() {
                         <span className="font-semibold text-zinc-200">{gt.genre}</span>
                         <div className="flex items-center gap-3">
                           <span className="font-bold text-purple-400">{gt.share}% share</span>
-                          <span className="text-emerald-400 font-semibold">{gt.growth}</span>
+                          {gt.growth && <span className="text-emerald-400 font-semibold">{gt.growth}</span>}
                           <span className="text-amber-400">★ {gt.sentiment} buzz</span>
                         </div>
                       </div>
@@ -1510,32 +1318,12 @@ export default function AdminPage() {
             <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h3 className="text-base font-bold text-white">Large Format Theatrical Dominance</h3>
-                  <p className="text-xs text-zinc-400 mt-0.5">Patron preference shifts toward experiential cinema</p>
+                  <h3 className="text-base font-bold text-white">Audience Sentiment</h3>
+                  <p className="text-xs text-zinc-400 mt-0.5">What audiences say right now</p>
                 </div>
                 <span className="text-[10px] font-mono text-indigo-400 border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 rounded">
                   MCP Telemetry
                 </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-4 pt-2">
-                <div className="rounded-xl border border-purple-500/20 bg-purple-950/20 p-4">
-                  <span className="text-2xl font-extrabold text-white">
-                    {analytics?.publicInsights?.nationalIndustryBenchmarks?.premiumLargeFormatShare != null
-                      ? `${analytics.publicInsights.nationalIndustryBenchmarks.premiumLargeFormatShare}%`
-                      : '—'}
-                  </span>
-                  <span className="text-xs text-purple-300 block font-semibold mt-1">Premium Large Format</span>
-                  <p className="text-[11px] text-zinc-400 mt-1">IMAX 70mm and Dolby Cinema share</p>
-                </div>
-
-                <div className="rounded-xl border border-indigo-500/20 bg-indigo-950/20 p-4">
-                  <span className="text-2xl font-extrabold text-white">
-                    {analytics?.publicInsights?.nationalIndustryBenchmarks?.nationalRepeatViewingFactor ?? '—'}
-                  </span>
-                  <span className="text-xs text-indigo-300 block font-semibold mt-1">Repeat Viewing Factor</span>
-                  <p className="text-[11px] text-zinc-400 mt-1">Sci-Fi enthusiasts viewing multiplier</p>
-                </div>
               </div>
 
               <div className="rounded-xl border border-zinc-800 bg-zinc-950/50 p-4 text-xs text-zinc-300 space-y-2">
@@ -1610,14 +1398,9 @@ export default function AdminPage() {
                     <p className="mt-2 text-xs text-zinc-400 leading-relaxed">{rec.description}</p>
                   </div>
 
-                  <div className="mt-6 pt-4 border-t border-zinc-800 flex items-center justify-end">
-                    <button
-                      onClick={() => showNotice(`⚡ Action triggered: "${rec.recommendedAction}" executed successfully!`)}
-                      className="flex items-center gap-1.5 rounded-xl bg-purple-600/20 border border-purple-500/40 px-4 py-2 text-xs font-semibold text-purple-300 hover:bg-purple-600/30 transition active:scale-95"
-                    >
-                      <Zap className="h-3.5 w-3.5 text-purple-400" />
-                      {rec.recommendedAction}
-                    </button>
+                  <div className="mt-6 pt-4 border-t border-zinc-800 flex items-center gap-1.5 text-xs font-semibold text-purple-300">
+                    <Zap className="h-3.5 w-3.5 text-purple-400 shrink-0" />
+                    Suggested: {rec.recommendedAction}
                   </div>
                 </div>
               ))
@@ -1738,6 +1521,7 @@ export default function AdminPage() {
                                 <div className="flex items-center gap-2 w-full">
                                   <input
                                     type="text"
+                                    aria-label={cfg.configKey}
                                     value={editingConfigVal}
                                     onChange={(e) => setEditingConfigVal(e.target.value)}
                                     className="flex-1 rounded-lg border border-emerald-500/50 bg-zinc-900 px-2.5 py-1 text-xs text-white focus:outline-none"
@@ -1752,6 +1536,7 @@ export default function AdminPage() {
                                   </button>
                                   <button
                                     type="button"
+                                    aria-label="Cancel editing"
                                     onClick={() => setEditingConfigKey(null)}
                                     className="rounded-lg border border-zinc-700 px-2 py-1 text-xs text-zinc-400 hover:text-white"
                                   >
@@ -1790,9 +1575,14 @@ export default function AdminPage() {
 
       {/* Add Movie Modal */}
       {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="relative w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
+        <Modal
+          label="Add new theatrical movie"
+          onClose={() => setIsAddModalOpen(false)}
+          overlayClassName="bg-black/80 backdrop-blur-sm"
+          className="relative w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl"
+        >
             <button
+              aria-label="Close"
               onClick={() => setIsAddModalOpen(false)}
               className="absolute top-4 right-4 rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
             >
@@ -1804,14 +1594,15 @@ export default function AdminPage() {
               <h3 className="text-lg font-bold text-white">Add New Theatrical Movie</h3>
             </div>
             <p className="text-xs text-zinc-400 mt-1">
-              Add a new release to CineMind's live theater catalog. Use the AI Auto-Draft button to generate synopsis and pricing automatically.
+              Add a new release to CineMind&apos;s live theater catalog. Use the AI Auto-Draft button to generate synopsis and pricing automatically.
             </p>
 
             <form onSubmit={handleCreateMovie} className="mt-6 space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-zinc-300 mb-1">Movie Title</label>
+                <label htmlFor="movie-movie-title" className="block text-xs font-semibold text-zinc-300 mb-1">Movie Title</label>
                 <div className="flex gap-2">
                   <input
+                    id="movie-movie-title"
                     type="text"
                     required
                     placeholder="e.g. Tron: Ares or Gladiator II"
@@ -1833,8 +1624,9 @@ export default function AdminPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-zinc-300 mb-1">Genre</label>
+                  <label htmlFor="movie-genre" className="block text-xs font-semibold text-zinc-300 mb-1">Genre</label>
                   <select
+                    id="movie-genre"
                     value={newGenre}
                     onChange={(e) => setNewGenre(e.target.value)}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-white focus:border-purple-500 focus:outline-none"
@@ -1850,8 +1642,9 @@ export default function AdminPage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-zinc-300 mb-1">Ticket Price ($)</label>
+                  <label htmlFor="movie-ticket-price" className="block text-xs font-semibold text-zinc-300 mb-1">Ticket Price ($)</label>
                   <input
+                    id="movie-ticket-price"
                     type="number"
                     step="0.5"
                     required
@@ -1864,8 +1657,9 @@ export default function AdminPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-zinc-300 mb-1">Duration</label>
+                  <label htmlFor="movie-duration" className="block text-xs font-semibold text-zinc-300 mb-1">Duration</label>
                   <input
+                    id="movie-duration"
                     type="text"
                     required
                     value={newDuration}
@@ -1875,25 +1669,22 @@ export default function AdminPage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-zinc-300 mb-1">Theatrical Release Date</label>
+                  <label htmlFor="movie-theatrical-release-date" className="block text-xs font-semibold text-zinc-300 mb-1">Theatrical Release Date</label>
                   <input
+                    id="movie-theatrical-release-date"
                     type="date"
                     required
                     value={newReleaseDate}
-                    onChange={(e) => {
-                      setNewReleaseDate(e.target.value)
-                      if (e.target.value) {
-                        setNewYear(new Date(e.target.value).getFullYear())
-                      }
-                    }}
+                    onChange={(e) => setNewReleaseDate(e.target.value)}
                     className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-white focus:border-purple-500 focus:outline-none [color-scheme:dark]"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-zinc-300 mb-1">Auditorium</label>
+                <label htmlFor="movie-auditorium" className="block text-xs font-semibold text-zinc-300 mb-1">Auditorium</label>
                 <select
+                  id="movie-auditorium"
                   value={newAuditorium}
                   onChange={(e) => setNewAuditorium(e.target.value)}
                   className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-white focus:border-purple-500 focus:outline-none"
@@ -1907,8 +1698,9 @@ export default function AdminPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-zinc-300 mb-1">Showtimes</label>
+                <label htmlFor="movie-showtimes" className="block text-xs font-semibold text-zinc-300 mb-1">Showtimes</label>
                 <input
+                  id="movie-showtimes"
                   type="text"
                   required
                   value={newShowtimes}
@@ -1918,8 +1710,9 @@ export default function AdminPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-zinc-300 mb-1">Synopsis</label>
+                <label htmlFor="movie-synopsis" className="block text-xs font-semibold text-zinc-300 mb-1">Synopsis</label>
                 <textarea
+                  id="movie-synopsis"
                   rows={2}
                   required
                   value={newSynopsis}
@@ -1930,20 +1723,21 @@ export default function AdminPage() {
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-semibold text-zinc-300">YouTube Trailer URL</label>
+                  <label htmlFor="movie-youtube-trailer-url" className="block text-xs font-semibold text-zinc-300">YouTube Trailer URL</label>
                   <span className="text-[10px] text-purple-400 font-mono">Watch/Shorts auto-embed converted</span>
                 </div>
                 <input
+                  id="movie-youtube-trailer-url"
                   type="url"
                   placeholder="https://www.youtube.com/watch?v=... or youtu.be/..."
                   value={newTrailerUrl}
                   onChange={(e) => setNewTrailerUrl(e.target.value)}
                   className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-white focus:border-purple-500 focus:outline-none"
                 />
-                {newTrailerUrl && (
+                {trailerPreview && (
                   <div className="mt-2 rounded-xl overflow-hidden border border-zinc-800 bg-black aspect-video max-h-40 relative">
                     <iframe
-                      src={normalizeYouTubeEmbedUrl(newTrailerUrl)}
+                      src={trailerPreview}
                       title="Trailer Preview"
                       className="w-full h-full"
                       allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -1954,8 +1748,9 @@ export default function AdminPage() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-zinc-300 mb-1">Director</label>
+                  <label htmlFor="movie-director" className="block text-xs font-semibold text-zinc-300 mb-1">Director</label>
                   <input
+                    id="movie-director"
                     type="text"
                     placeholder="e.g. Denis Villeneuve"
                     value={newDirector}
@@ -1965,8 +1760,9 @@ export default function AdminPage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-zinc-300 mb-1">Lead Cast</label>
+                  <label htmlFor="movie-lead-cast" className="block text-xs font-semibold text-zinc-300 mb-1">Lead Cast</label>
                   <input
+                    id="movie-lead-cast"
                     type="text"
                     placeholder="e.g. Timothée Chalamet, Zendaya"
                     value={newCast}
@@ -1977,8 +1773,9 @@ export default function AdminPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-zinc-300 mb-1">MPAA Age Rating</label>
+                <label htmlFor="movie-mpaa-age-rating" className="block text-xs font-semibold text-zinc-300 mb-1">MPAA Age Rating</label>
                 <select
+                  id="movie-mpaa-age-rating"
                   value={newAgeRating}
                   onChange={(e) => setNewAgeRating(e.target.value)}
                   className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-white focus:border-purple-500 focus:outline-none"
@@ -2007,8 +1804,7 @@ export default function AdminPage() {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   )
