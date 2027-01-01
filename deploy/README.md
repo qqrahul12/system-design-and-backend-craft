@@ -48,6 +48,18 @@ Copy `deploy/.env` somewhere safe, such as a password manager. Without `TICKET_H
 
 For AI answers, put `GEMINI_API_KEY` or `GROQ_API_KEY` in `deploy/.env` and run `deploy/start.sh`.
 
+### Optional: starting data
+
+`data/india-launch.sql` adds cinemas in Hyderabad, Bengaluru, Mumbai and Delhi with their seats, upcoming films, and sample accounts. Run it in `deploy/`. It never changes existing rows:
+
+```bash
+sudo docker compose exec -T postgres psql -U cinemind < data/india-launch.sql
+```
+
+The sample accounts cannot sign in until you give them a password: `./set-password.sh priya.sharma@example.com`.
+
+Showtimes are in Indian time. For another time zone, add for example `CINEMIND_TIMEZONE=Europe/London` to `.env` and run `./start.sh`.
+
 ## 4. Keep backups off the server
 A backup is made every day in `deploy/backups/` and kept for 14 days. Those files are lost if the server is lost, so copy them elsewhere too.
 

@@ -65,6 +65,20 @@ public class ScreeningService {
         if (screening.showDate().isAfter(now.toLocalDate().plusDays(MAX_DAYS_AHEAD))) {
             throw ApiException.badRequest("Tickets are not on sale for this date yet.");
         }
+        LocalDate opens = releaseDate(screening.movieTitle());
+        if (opens != null && screening.showDate().isBefore(opens)) {
+            throw ApiException.badRequest("This film opens on " + opens + ".");
+        }
+    }
+
+    /** Null when the film has no complete release date. */
+    private LocalDate releaseDate(String title) {
+        List<String> dates = jdbc.queryForList("SELECT release_date FROM movies WHERE title = ? ORDER BY id LIMIT 1", String.class, title);
+        try {
+            return dates.isEmpty() || blank(dates.get(0)) ? null : LocalDate.parse(dates.get(0).trim());
+        } catch (DateTimeParseException e) {
+            return null;
+        }
     }
 
     public boolean startsWithin(LocalDate date, String time, int hours) {

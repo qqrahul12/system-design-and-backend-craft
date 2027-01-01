@@ -41,6 +41,7 @@ services:
       TICKET_HMAC_SECRET: ${TICKET_HMAC_SECRET:?run deploy/setup.sh}
       ALLOWED_ORIGINS: https://${DOMAIN}
       SESSION_COOKIE_SECURE: "true"
+      CINEMIND_TIMEZONE: ${CINEMIND_TIMEZONE:-Asia/Kolkata} # the time zone of the showtimes
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
