@@ -59,3 +59,12 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm build
+
+  production-setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: scripts/test-deploy.sh

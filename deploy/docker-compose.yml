@@ -1,0 +1,89 @@
+# CineMind on one server: website, API, PostgreSQL, Redis, HTTPS and daily backups. See deploy/README.md.
+# Settings come from deploy/.env, which setup.sh writes. Only Caddy is reachable from outside.
+name: cinemind
+
+x-common: &common
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+
+services:
+  caddy:
+    <<: *common
+    image: caddy:2-alpine
+    environment: { DOMAIN: "${DOMAIN:?run deploy/setup.sh}" }
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data"] # /data holds the certificates
+    depends_on: [api, ui]
+
+  ui:
+    <<: *common
+    build:
+      context: ../ai-assistant-ui
+      args: # built into the website: rebuild after changing the domain
+        NEXT_PUBLIC_API_URL: https://${DOMAIN}
+        NEXT_PUBLIC_WS_URL: wss://${DOMAIN}
+    mem_limit: 384m
+
+  api:
+    <<: *common
+    build: ../ai-assistant-service
+    mem_limit: 768m
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cinemind
+      SPRING_DATASOURCE_USERNAME: cinemind
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/setup.sh}
+      SPRING_DATA_REDIS_HOST: redis
+      TICKET_HMAC_SECRET: ${TICKET_HMAC_SECRET:?run deploy/setup.sh}
+      ALLOWED_ORIGINS: https://${DOMAIN}
+      SESSION_COOKIE_SECURE: "true"
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health | grep -q UP"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  postgres:
+    <<: *common
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: cinemind, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}", POSTGRES_DB: cinemind }
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U cinemind"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Only a cache and live events: nothing is lost when it restarts.
+  redis:
+    <<: *common
+    image: redis:7-alpine
+    command: redis-server --save "" --appendonly no --maxmemory 64mb --maxmemory-policy allkeys-lru
+
+  # Daily dump to deploy/backups, and to BACKUP_UPLOAD_URL when set. Unhealthy when the last good backup is over 26 hours old.
+  backup:
+    <<: *common
+    build: ./backup
+    environment:
+      PGHOST: postgres
+      PGUSER: cinemind
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_UPLOAD_URL: ${BACKUP_UPLOAD_URL:-}
+    volumes: ["./backups:/backups"]
+    depends_on:
+      api: { condition: service_healthy } # it creates the tables: an earlier backup would be empty
+    healthcheck:
+      test: ["CMD-SHELL", "find /backups/.last-success -mmin -1560 | grep -q ."]
+      interval: 60s
+      start_period: 60s
+
+volumes:
+  postgres-data:
+  caddy-data:

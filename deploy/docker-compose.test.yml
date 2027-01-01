@@ -1,0 +1,6 @@
+# Only for scripts/test-deploy.sh: backups go to a throwaway volume.
+services:
+  backup:
+    volumes: ["backup-data:/backups"]
+volumes:
+  backup-data:
